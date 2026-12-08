@@ -33,6 +33,14 @@ export class ForkEmptyError extends Schema.TaggedError<ForkEmptyError>()("Sessio
   }
 }
 
+export class SendEmptyError extends Schema.TaggedError<SendEmptyError>()("Session.SendEmptyError", {
+  sessionID: SessionSchema.ID,
+}) {
+  override get message() {
+    return "Nothing to send yet"
+  }
+}
+
 export class MessageDecodeError extends Schema.TaggedError<MessageDecodeError>()("Session.MessageDecodeError", {
   sessionID: SessionSchema.ID,
   messageID: SessionMessage.ID,

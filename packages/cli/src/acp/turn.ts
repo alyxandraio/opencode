@@ -268,6 +268,10 @@ export const make = Effect.fnUntraced(function* (input: {
       yield* input.client.session.compact({ sessionID, id: prompt.start.id }).pipe(Effect.catch(ACPClient.classify))
       return
     }
+    if (prompt.start.type === "send") {
+      yield* input.client.session.send({ sessionID }).pipe(Effect.catch(ACPClient.classify))
+      return
+    }
     const command = prompt.command
     if (command) {
       yield* input.client.session

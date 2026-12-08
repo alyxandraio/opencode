@@ -18,7 +18,7 @@ import {
 
 const RetryMeta = "opencode/retry"
 
-export type TurnStart = { readonly type: "input" | "compaction"; readonly id: SessionMessage.ID }
+export type TurnStart = { readonly type: "input" | "compaction" | "send"; readonly id: SessionMessage.ID }
 
 export type Terminal = "succeeded" | "failed" | "interrupted"
 
@@ -137,6 +137,14 @@ export function fold(state: TurnState, event: OpenCodeEvent, ctx: TurnContext): 
       event.type === "session.inbox.delivered" &&
       (!ctx.start || event.data.inboxID === ctx.start.id)
     return { state: started ? { ...settled, started: true } : settled, outputs: [] }
+  }
+  if (
+    event.type === "session.execution.started" &&
+    sessionID === ctx.sessionID &&
+    ctx.start?.type === "send" &&
+    !state.started
+  ) {
+    return { state: { ...state, started: true }, outputs: [] }
   }
   if (!child && !state.started) return { state, outputs: [] }
   return child ? childEvent(state, event, ctx, child) : rootEvent(state, event, ctx)

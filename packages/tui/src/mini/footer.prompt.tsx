@@ -43,6 +43,7 @@ import {
   EXIT_COMMANDS,
   isExitCommand,
   isCompactCommand,
+  isSendCommand,
   mentionTriggerIndex,
   slashTriggerIndex,
   isNewCommand,
@@ -527,6 +528,12 @@ export function createPromptState(input: PromptInput): PromptState {
         name: "compact",
         display: "/compact",
         description: "compact older session context to free space",
+      } satisfies SlashOption,
+      {
+        kind: "slash",
+        name: "send",
+        display: "/send",
+        description: "continue the conversation without adding a user prompt",
       } satisfies SlashOption,
       ...EXIT_COMMANDS.map(
         (name) => ({ kind: "slash", name, display: `/${name}`, description: "close OpenCode" }) satisfies SlashOption,
@@ -1376,6 +1383,7 @@ export function createPromptState(input: PromptInput): PromptState {
       (next.mode === "shell" ||
         isNewCommand(next.text) ||
         isCompactCommand(next.text) ||
+        isSendCommand(next.text) ||
         isExitCommand(next.text) ||
         next.text.trim().toLowerCase() === "/settings")
     ) {
@@ -1394,7 +1402,12 @@ export function createPromptState(input: PromptInput): PromptState {
     }
 
     const parsed =
-      command || next.parts.some((part) => part.type === "skill") || next.mode === "shell" || isNewCommand(next.text)
+      command ||
+      next.parts.some((part) => part.type === "skill") ||
+      next.mode === "shell" ||
+      isNewCommand(next.text) ||
+      isCompactCommand(next.text) ||
+      isSendCommand(next.text)
         ? undefined
         : parseSlashCommand(next.text, input.commands())
     if (parsed?.type === "pending") {

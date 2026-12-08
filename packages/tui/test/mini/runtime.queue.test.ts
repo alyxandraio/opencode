@@ -160,6 +160,113 @@ describe("run runtime queue", () => {
     expect(order).toEqual(["run:first", "compact", "run:later"])
   })
 
+  test("treats /send as a local continue command", async () => {
+    const ui = createFooterApiFixture()
+    const seen: string[] = []
+    let continued = 0
+
+    const task = runPromptQueue({
+      footer: ui.api,
+      onContinue: async () => {
+        continued += 1
+      },
+      run: async (input) => {
+        seen.push(input.text)
+        ui.api.close()
+      },
+    })
+
+    ui.submit("/send")
+    ui.submit("hello")
+    await task
+
+    expect(continued).toBe(1)
+    expect(seen).toEqual(["hello"])
+    expect(ui.commits).toEqual([])
+  })
+
+  test("keeps prompts submitted after an in-flight /send behind the continue barrier", async () => {
+    const ui = createFooterApiFixture()
+    const active = Promise.withResolvers<void>()
+    const order: string[] = []
+
+    const task = runPromptQueue({
+      footer: ui.api,
+      onContinue: async () => {
+        order.push("send")
+      },
+      admit: async (prompt) => {
+        order.push(`admit:${prompt.text}`)
+      },
+      run: async (prompt) => {
+        order.push(`run:${prompt.text}`)
+        if (prompt.text === "first") await active.promise
+        if (prompt.text === "later") ui.api.close()
+      },
+    })
+
+    ui.submit("first")
+    await Promise.resolve()
+    ui.submit("/send")
+    ui.submit("later")
+    await Promise.resolve()
+    expect(order).toEqual(["run:first"])
+
+    active.resolve()
+    await task
+    expect(order).toEqual(["run:first", "send", "run:later"])
+  })
+
+  test("reports /send failures via onAdmissionError and keeps draining", async () => {
+    const ui = createFooterApiFixture()
+    const errors: string[] = []
+    const seen: string[] = []
+
+    const task = runPromptQueue({
+      footer: ui.api,
+      onContinue: async () => {
+        throw new Error("Nothing to send yet")
+      },
+      onAdmissionError: (_prompt, error) => {
+        errors.push(error instanceof Error ? error.message : String(error))
+      },
+      run: async (input) => {
+        seen.push(input.text)
+        ui.api.close()
+      },
+    })
+
+    ui.submit("/send")
+    ui.submit("after")
+    await task
+
+    expect(errors).toEqual(["Nothing to send yet"])
+    expect(seen).toEqual(["after"])
+  })
+
+  test("shell mode submits /send instead of continuing the session", async () => {
+    const ui = createFooterApiFixture()
+    const seen: RunPrompt[] = []
+    let continued = 0
+
+    const task = runPromptQueue({
+      footer: ui.api,
+      onContinue: async () => {
+        continued += 1
+      },
+      run: async (input) => {
+        seen.push(input)
+        ui.api.close()
+      },
+    })
+
+    ui.submit("/send", "shell")
+    await task
+
+    expect(continued).toBe(0)
+    expect(seen).toEqual([{ text: "/send", parts: [], mode: "shell" }])
+  })
+
   test("shell mode submits /exit as a shell command", async () => {
     const ui = createFooterApiFixture()
     const seen: RunPrompt[] = []

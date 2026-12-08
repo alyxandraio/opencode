@@ -531,6 +531,19 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     if (sessionID) dispatchCommands({ type: "compact.requested", sessionID })
   }
 
+  const send = () => {
+    const sessionID = actions.session.identity.params.id
+
+    if (!sessionID) return
+    void data.session.send({ sessionID, model: actions.model() }).catch((cause) => {
+      showToast({
+        variant: "error",
+        title: language.t("command.session.send"),
+        description: formatServerError(cause, language.t),
+      })
+    })
+  }
+
   const fork = () => {
     if (actions.session.identity.params.id) openDialog("fork")
   }
@@ -573,6 +586,14 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       slash: "compact",
       disabled: !actions.session.identity.params.id || !hasMessages(),
       onSelect: compact,
+    }),
+    sessionCommand({
+      id: "session.send",
+      title: language.t("command.session.send"),
+      description: language.t("command.session.send.description"),
+      slash: "send",
+      disabled: !actions.session.identity.params.id || !hasMessages(),
+      onSelect: send,
     }),
     sessionCommand({
       id: "session.background",

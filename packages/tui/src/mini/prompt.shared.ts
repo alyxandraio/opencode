@@ -83,6 +83,10 @@ export function isCompactCommand(input: string): boolean {
   return input.trim().toLowerCase() === "/compact"
 }
 
+export function isSendCommand(input: string): boolean {
+  return input.trim().toLowerCase() === "/send"
+}
+
 export function createPromptHistory(items?: RunPrompt[]): PromptHistoryState {
   const list = (items ?? [])
     .filter((item) => item.text.trim().length > 0 || item.parts.some((part) => part.type === "file"))

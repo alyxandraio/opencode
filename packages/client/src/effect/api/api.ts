@@ -266,6 +266,10 @@ export type SessionCompactInput = {
 export type SessionCompactOutput = SessionInbox.Compaction
 export type SessionCompactOperation<E = never> = (input: SessionCompactInput) => Effect.Effect<SessionCompactOutput, E>
 
+export type SessionSendInput = { readonly sessionID: Session.ID }
+export type SessionSendOutput = void
+export type SessionSendOperation<E = never> = (input: SessionSendInput) => Effect.Effect<SessionSendOutput, E>
+
 export type SessionRevertStageInput = {
   readonly sessionID: Session.ID
   readonly messageID: SessionMessage.ID
@@ -427,6 +431,7 @@ export interface SessionApi<E = never> {
   readonly synthetic: SessionSyntheticOperation<E>
   readonly shell: SessionShellOperation<E>
   readonly compact: SessionCompactOperation<E>
+  readonly send: SessionSendOperation<E>
   readonly revert: {
     readonly stage: SessionRevertStageOperation<E>
     readonly clear: SessionRevertClearOperation<E>

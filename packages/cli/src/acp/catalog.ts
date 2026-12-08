@@ -8,9 +8,12 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Cause, Deferred, Effect, Exit, Schedule, Semaphore, Stream, SubscriptionRef } from "effect"
 import { ACPError } from "./error"
 
-export const builtinCommands = new Map([
-  ["compact", { description: "Compact the session", start: "compaction" as const }],
-])
+export const builtinCommands = new Map<string, { readonly description: string; readonly start: "compaction" | "send" }>(
+  [
+    ["compact", { description: "Compact the session", start: "compaction" }],
+    ["send", { description: "Continue the conversation without adding a user prompt", start: "send" }],
+  ],
+)
 
 export type Catalog = {
   readonly models: ReadonlyArray<Model.Info>

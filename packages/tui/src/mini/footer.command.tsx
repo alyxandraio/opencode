@@ -454,6 +454,14 @@ export function RunCommandMenuBody(props: {
       {
         action: "slash",
         category: "Session",
+        name: "send",
+        display: "Send turn",
+        footer: "/send",
+        keywords: "send continue resume turn",
+      },
+      {
+        action: "slash",
+        category: "Session",
         name: "new",
         display: "New session",
         footer: "/new",

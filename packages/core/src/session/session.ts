@@ -1,5 +1,6 @@
 export * as Session from "./session.js"
 
+import { and, eq, lt, notInArray } from "drizzle-orm"
 import { DateTime, Effect, Fiber, Scope } from "effect"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
@@ -19,6 +20,7 @@ import {
   InboxConflictError,
   NotFoundError,
   PromptConflictError,
+  SendEmptyError,
   ShellStartError,
 } from "./error.js"
 import { SessionEvent } from "./event.js"
@@ -29,6 +31,7 @@ import { SessionPrompt } from "./prompt.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
+import { SessionMessageTable } from "./sql.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
@@ -110,7 +113,8 @@ export const make = Effect.fn("Session.make")(function* () {
     const session = yield* get(sessionID)
     // Without a stored agent the Session runs as its Location's default, which its last step records.
     const current =
-      session.agent ?? (yield* store.lastAssistantAfter({ sessionID }).pipe(Effect.orElseSucceed(() => undefined)))?.agent
+      session.agent ??
+      (yield* store.lastAssistantAfter({ sessionID }).pipe(Effect.orElseSucceed(() => undefined)))?.agent
     if (current === input.agent) return
     yield* bus.publish(SessionEvent.AgentSelected, { sessionID, agent: input.agent, previous: session.agent })
   })
@@ -305,6 +309,40 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* requireOpen(session)
     yield* execution.resume(sessionID)
   })
+  const send = Effect.fn("Session.send")(function* (sessionID: SessionSchema.ID) {
+    const session = yield* get(sessionID)
+    yield* requireOpen(session)
+    const db = database.db
+    const revertSeq = session.revert
+      ? (yield* db
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(
+            and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, session.revert.messageID)),
+          )
+          .get()
+          .pipe(Effect.orDie))?.seq
+      : undefined
+    const hasContent = yield* db
+      .select({ id: SessionMessageTable.id })
+      .from(SessionMessageTable)
+      .where(
+        and(
+          eq(SessionMessageTable.session_id, sessionID),
+          revertSeq === undefined ? undefined : lt(SessionMessageTable.seq, revertSeq),
+          notInArray(SessionMessageTable.type, ["agent-switched", "model-switched", "idle", "system"]),
+        ),
+      )
+      .limit(1)
+      .get()
+      .pipe(Effect.orDie)
+    if (!hasContent && !(yield* SessionInbox.has(db, sessionID, "input")))
+      return yield* new SendEmptyError({ sessionID })
+    if (session.revert) yield* SessionRevert.commit(bus, session)
+    yield* execution
+      .resume(sessionID)
+      .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }), Effect.asVoid)
+  })
   const admitSynthetic = SessionSynthetic.make(store, admission, execution.wake)
   const synthetic = (sessionID: SessionSchema.ID, input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">) =>
     admitSynthetic({ ...input, sessionID })
@@ -358,6 +396,7 @@ export const make = Effect.fn("Session.make")(function* () {
     compact,
     wait,
     resume,
+    send,
     interrupt,
     cancelInbox,
     steerInbox,
@@ -384,6 +423,7 @@ export const make = Effect.fn("Session.make")(function* () {
     const compact = operations.compact.bind(undefined, sessionID)
     const wait = operations.wait.bind(undefined, sessionID)
     const resume = operations.resume.bind(undefined, sessionID)
+    const send = operations.send.bind(undefined, sessionID)
     const interrupt = operations.interrupt.bind(undefined, sessionID)
     const cancelInbox = operations.cancelInbox.bind(undefined, sessionID)
     const steerInbox = operations.steerInbox.bind(undefined, sessionID)
@@ -413,6 +453,7 @@ export const make = Effect.fn("Session.make")(function* () {
       compact,
       wait,
       resume,
+      send,
       interrupt,
       cancelInbox,
       steerInbox,

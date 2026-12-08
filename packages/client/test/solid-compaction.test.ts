@@ -328,6 +328,50 @@ test("creation failure rejects gated prompt, compaction, and following preparati
   gate.resolve()
 })
 
+test("session.send switches agent and model, calls /send without adding optimistic rows, and serializes follow-up prompts", async () => {
+  using fixture = setup(async (request) => {
+    const rpc = new URL(request.url).pathname.split("/").at(-1)
+    if (rpc === "agent") {
+      fixture.calls.push("agent")
+      return new Response(null, { status: 204 })
+    }
+    if (rpc === "send") {
+      fixture.calls.push("send")
+      return new Response(null, { status: 204 })
+    }
+    return undefined
+  })
+
+  const send = fixture.data.session.send({
+    sessionID,
+    agent: "plan",
+    model: { providerID: "demo", id: "model" },
+  })
+  const prompt = fixture.data.session.prompt({ sessionID, text: "Follow up" })
+  expect(fixture.data.session.pending.list(sessionID).map((row) => row.type)).toEqual(["user"])
+  await wait(() => fixture.calls.length === 2)
+  expect(fixture.calls).toEqual(["agent", "model"])
+
+  fixture.model.resolve()
+  await Promise.all([send, prompt])
+  expect(fixture.calls).toEqual(["agent", "model", "send", "prompt"])
+})
+
+test("session.send failure does not block subsequent prompts", async () => {
+  using fixture = setup(async (request) => {
+    if (!request.url.endsWith("/send")) return undefined
+    fixture.calls.push("send")
+    return Response.json({ _tag: "InvalidRequestError", message: "Nothing to send yet" }, { status: 400 })
+  })
+
+  const failed = fixture.data.session.send({ sessionID }).catch((error: unknown) => error)
+  const prompt = fixture.data.session.prompt({ sessionID, text: "Follow up" })
+
+  expect(await failed).toBeInstanceOf(Error)
+  await prompt
+  expect(fixture.calls).toEqual(["send", "prompt"])
+})
+
 const sessionID = "ses_compact"
 const event = { id: "evt_compact", created: 10, durable: { aggregateID: sessionID, seq: 1, version: 1 } }
 const item = (id: string, timeCreated = 10): SessionInboxCompaction => ({

@@ -2006,6 +2006,13 @@ export function createData(config: CreateDataInput) {
         compacting.set(input.sessionID, { id, observed, request })
         return request
       },
+      send(input: { sessionID: string; agent?: string; model?: ModelRef }) {
+        return sendAdmission(input.sessionID, async () => {
+          if (input.agent) await api().session.switchAgent({ sessionID: input.sessionID, agent: input.agent })
+          if (input.model) await api().session.switchModel({ sessionID: input.sessionID, model: input.model })
+          return api().session.send({ sessionID: input.sessionID })
+        })
+      },
       // Runs a session request this layer does not model, such as a shell or a
       // server command, in the session's send chain: `prepare` and then `send`
       // start once the prompts, compactions and sequenced requests made before

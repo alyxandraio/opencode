@@ -9,6 +9,7 @@ import { createTwoFilesPatch } from "diff"
 import { tmpdir } from "../fixture/tmpdir"
 import {
   delivered,
+  executionStarted,
   fileDiff,
   durableEvent,
   ephemeralEvent,
@@ -252,20 +253,37 @@ describe("acp prompt turns over the wire", () => {
     })
   })
 
-  test("routes slash commands and compact through their session endpoints", async () => {
-    await using acp = await startWire()
+  test("routes slash commands, compact, and send through their session endpoints", async () => {
+    await using acp = await startWire({
+      onSend: ({ sessionID }) => [
+        executionStarted(sessionID),
+        textDelta(sessionID, "msg_sent", "resumed"),
+        stepEnded(sessionID, "msg_sent"),
+        succeeded(sessionID),
+      ],
+    })
     acp.server.catalog.commands = [reviewCommand, { name: "compact", description: "Server compact" }]
     await acp.initialize()
     const session = await acp.newSession()
 
     const command = await acp.prompt(session.sessionId, "/review now")
     const compact = await acp.prompt(session.sessionId, "/compact")
+    const send = await acp.prompt(session.sessionId, "/send")
 
-    expect([command.stopReason, compact.stopReason]).toEqual(["end_turn", "end_turn"])
+    expect([command.stopReason, compact.stopReason, send.stopReason]).toEqual(["end_turn", "end_turn", "end_turn"])
     expect(acp.server.submissions).toEqual([
       { kind: "command", sessionID: session.sessionId, name: "review", text: "now", files: [], delivery: "steer" },
       { kind: "compact", sessionID: session.sessionId, id: expect.stringMatching(/^msg_/) },
+      { kind: "send", sessionID: session.sessionId },
     ])
+    expect(turnUpdates(acp.updates)).toContainEqual({
+      sessionId: session.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg_sent",
+        content: { type: "text", text: "resumed" },
+      },
+    })
     expect(
       (await acp.waitForUpdate((item) => item.update.sessionUpdate === "available_commands_update")).update,
     ).toEqual({
@@ -273,6 +291,7 @@ describe("acp prompt turns over the wire", () => {
       availableCommands: [
         { name: "review", description: "Review changes" },
         { name: "compact", description: "Compact the session" },
+        { name: "send", description: "Continue the conversation without adding a user prompt" },
       ],
     })
   })
@@ -313,6 +332,7 @@ describe("acp prompt turns over the wire", () => {
       availableCommands: [
         { name: "review", description: "Review changes" },
         { name: "compact", description: "Compact the session" },
+        { name: "send", description: "Continue the conversation without adding a user prompt" },
         { name: "aws", description: "AWS observability" },
       ],
     })

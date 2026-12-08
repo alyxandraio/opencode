@@ -41,6 +41,7 @@ import {
   MessageNotFoundError,
   NotFoundError,
   PromptConflictError,
+  SendEmptyError,
   ShellStartError,
   SkillNotFoundError,
   SyntheticConflictError,
@@ -122,6 +123,7 @@ export {
   MessageNotFoundError,
   NotFoundError,
   PromptConflictError,
+  SendEmptyError,
   ShellStartError,
   SkillNotFoundError,
   SyntheticConflictError,
@@ -260,6 +262,7 @@ export interface Interface {
   readonly resume: (
     sessionID: SessionSchema.ID,
   ) => Effect.Effect<void, NotFoundError | ClosedError | SessionRunner.RunError>
+  readonly send: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError | ClosedError | SendEmptyError>
   readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   readonly synthetic: (
     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
@@ -571,6 +574,7 @@ const layer = Layer.effect(
           .pipe(Effect.catchTag("Session.SyntheticConflictError", Effect.die))
       }),
       resume: (sessionID) => sessions.forSession(sessionID).resume(),
+      send: (sessionID) => sessions.forSession(sessionID).send(),
       synthetic: (input) => sessions.forSession(input.sessionID).synthetic(input),
       interrupt: (sessionID, options) => sessions.forSession(sessionID).interrupt(options),
       revert: {

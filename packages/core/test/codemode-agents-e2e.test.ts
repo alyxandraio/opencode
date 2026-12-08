@@ -727,11 +727,13 @@ describe("agent.start() worker handles", () => {
         yield* Effect.all([
           tag(h.sessions.prompt({ sessionID: workerID, text: "late" })),
           tag(h.sessions.resume(workerID)),
+          tag(h.sessions.send(workerID)),
           tag(h.sessions.compact({ sessionID: workerID })),
           tag(h.sessions.shell({ sessionID: workerID, command: "echo hi" })),
           tag(h.sessions.skill({ sessionID: workerID, skill: Skill.ID.make("codemode-agents") })),
         ]),
       ).toEqual([
+        "Session.ClosedError",
         "Session.ClosedError",
         "Session.ClosedError",
         "Session.ClosedError",

@@ -3879,6 +3879,10 @@ export type SessionCompactInput = {
 
 export type SessionCompactOutput = { data: SessionInboxCompaction }["data"]
 
+export type SessionSendInput = { readonly sessionID: string }
+
+export type SessionSendOutput = void
+
 export type SessionRevertStageInput = {
   readonly sessionID: string
   readonly messageID: string

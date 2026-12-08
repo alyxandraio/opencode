@@ -5,6 +5,7 @@ import {
   isCompactCommand,
   isExitCommand,
   isNewCommand,
+  isSendCommand,
   movePromptHistory,
   promptAppend,
   pushPromptHistory,
@@ -69,6 +70,12 @@ describe("run prompt shared", () => {
     expect(isCompactCommand("/compact")).toBe(true)
     expect(isCompactCommand(" /COMPACT ")).toBe(true)
     expect(isCompactCommand("/summarize")).toBe(false)
+  })
+
+  test("recognizes only the send command", () => {
+    expect(isSendCommand("/send")).toBe(true)
+    expect(isSendCommand(" /SEND ")).toBe(true)
+    expect(isSendCommand("/send now")).toBe(false)
   })
 })
 

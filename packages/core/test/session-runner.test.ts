@@ -39,7 +39,7 @@ import { Job } from "@opencode/core/job"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { Snapshot } from "@opencode/core/snapshot"
-import { StepFailedError } from "@opencode/core/session/error"
+import { NotFoundError, SendEmptyError, StepFailedError } from "@opencode/core/session/error"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -8273,5 +8273,154 @@ describe("SessionRunnerLLM", () => {
     expect(defect).toBeInstanceOf(Error)
     if (!(defect instanceof Error)) return
     expect(defect.message).toBe("Tool input delta before start: call-1")
+  })
+
+  scenario("send continues at the latest point without adding a user prompt", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("Stopped halfway", "text-first"),
+      TestLLM.toolCall("call-send", "echo", { text: "resumed" }),
+      TestLLM.text("Finished after tool", "text-after-tool"),
+    )
+
+    yield* s.runPrompt("Start the task")
+    expect(s.requests).toHaveLength(1)
+
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect(s.requests).toHaveLength(3)
+    expect(s.requests[1]?.messages).toHaveLength(2)
+    expect(s.requests[1]?.messages).toMatchObject([
+      { role: "user", content: [TextPart.make("Start the task")] },
+      { role: "assistant", content: [TextPart.make("Stopped halfway")] },
+    ])
+    expect(messageRoles(s.requests[2])).toEqual(["user", "assistant", "assistant", "tool"])
+    expect(s.executions).toEqual(["resumed"])
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Start the task"),
+      Expected.assistant({}, [Expected.text("Stopped halfway")]),
+      Expected.assistant({}, [Expected.completedTool({ id: "call-send" }, { content: [Expected.text("resumed")] })]),
+      Expected.assistant({}, [Expected.text("Finished after tool")]),
+    ])
+  })
+
+  scenario("send continues from a manual compaction checkpoint without a new user prompt", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("Initial reply", "text-initial"),
+      TestLLM.text("## Objective\n- Finish work", "send-summary"),
+      TestLLM.text("Picked up from checkpoint", "text-picked-up"),
+    )
+
+    yield* s.runPrompt("Build the feature")
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+    expect(s.requests).toHaveLength(2)
+
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect(s.requests).toHaveLength(3)
+    expect(s.requests[2]?.messages).toHaveLength(1)
+    expect(s.requests[2]?.messages[0]?.role).toBe("user")
+    expect(userTexts(s.requests[2])[0]).toContain("<summary>\n## Objective\n- Finish work\n</summary>")
+    expect(yield* s.context).toMatchObject([
+      { type: "compaction", status: "completed", summary: "## Objective\n- Finish work" },
+      Expected.assistant({}, [Expected.text("Picked up from checkpoint")]),
+    ])
+  })
+
+  scenario("send resets step allowance after hitting the agent step limit", function* (s) {
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("build"), (agent) => {
+        agent.steps = 2
+      }),
+    )
+    yield* s.llm.push(
+      TestLLM.toolCall("call-limit-1", "echo", { text: "step-1" }),
+      TestLLM.text("Paused at step limit", "text-limit"),
+      TestLLM.toolCall("call-limit-2", "echo", { text: "step-2" }),
+      TestLLM.text("Done after send", "text-after-limit"),
+    )
+
+    yield* s.runPrompt("Run two steps")
+    expect(s.requests).toHaveLength(2)
+    expect(s.requests[1]?.toolChoice).toMatchObject({ type: "none" })
+
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect(s.requests).toHaveLength(4)
+    expect(s.requests[2]?.toolChoice).toBeUndefined()
+    expect(s.requests[3]?.toolChoice).toMatchObject({ type: "none" })
+    expect(s.executions).toEqual(["step-1", "step-2"])
+  })
+
+  scenario(
+    "send rejects empty, metadata-only, and fully reverted sessions without losing a staged revert",
+    function* (s) {
+      const emptyError = yield* s.session.send(sessionID).pipe(Effect.flip)
+      expect(emptyError).toBeInstanceOf(SendEmptyError)
+
+      const missingError = yield* s.session.send(Session.ID.make("ses_missing_send")).pipe(Effect.flip)
+      expect(missingError).toBeInstanceOf(NotFoundError)
+
+      yield* s.session.switchAgent({ sessionID, agent: Agent.ID.make("build") })
+      yield* s.session.switchModel({
+        sessionID,
+        model: Model.Ref.make({ providerID: Provider.ID.make(model.provider), id: ID.make(model.id) }),
+      })
+      expect((yield* s.messages).map((message) => message.type)).toEqual(["model-switched", "agent-switched"])
+      expect(yield* s.session.send(sessionID).pipe(Effect.flip)).toBeInstanceOf(SendEmptyError)
+      expect(s.requests).toHaveLength(0)
+
+      yield* s.llm.push(TestLLM.text("First answer", "text-only"))
+      const first = yield* s.runPrompt("First prompt")
+      yield* s.session.revert.stage({ sessionID, messageID: first.id, files: false })
+
+      expect(yield* s.session.send(sessionID).pipe(Effect.flip)).toBeInstanceOf(SendEmptyError)
+      expect((yield* s.session.get(sessionID)).revert?.messageID).toBe(first.id)
+      expect(s.requests).toHaveLength(1)
+    },
+  )
+
+  scenario("send commits a partial staged revert and continues from the earlier history", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("First answer", "text-first"),
+      TestLLM.text("Second answer", "text-second"),
+      TestLLM.text("Continued after revert", "text-continued"),
+    )
+
+    yield* s.runPrompt("First prompt")
+    const second = yield* s.runPrompt("Second prompt")
+    yield* s.session.revert.stage({ sessionID, messageID: second.id, files: false })
+
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect((yield* s.session.get(sessionID)).revert).toBeUndefined()
+    expect(s.requests).toHaveLength(3)
+    expect(s.requests[2]?.messages).toHaveLength(2)
+    expect(s.requests[2]?.messages).toMatchObject([
+      { role: "user", content: [TextPart.make("First prompt")] },
+      { role: "assistant", content: [TextPart.make("First answer")] },
+    ])
+    expect(yield* s.context).toMatchObject([
+      Expected.user("First prompt"),
+      Expected.assistant({}, [Expected.text("First answer")]),
+      Expected.assistant({}, [Expected.text("Continued after revert")]),
+    ])
+  })
+
+  scenario("send drains pending inbox input on an otherwise empty session", function* (s) {
+    yield* s.llm.push(TestLLM.text("Handled pending input", "text-pending"))
+    yield* s.admit("Waiting in inbox")
+    expect(s.requests).toHaveLength(0)
+
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect(s.requests).toHaveLength(1)
+    expect(userTexts(s.requests[0])).toEqual(["Waiting in inbox"])
   })
 })

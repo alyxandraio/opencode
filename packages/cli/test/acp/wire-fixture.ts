@@ -106,6 +106,7 @@ type Submission =
   | ({ readonly kind: "prompt"; readonly sessionID: string } & typeof PromptBody.Type)
   | ({ readonly kind: "command"; readonly sessionID: string } & typeof CommandBody.Type)
   | ({ readonly kind: "compact"; readonly sessionID: string } & typeof CompactBody.Type)
+  | { readonly kind: "send"; readonly sessionID: string }
   | ({ readonly kind: "synthetic"; readonly sessionID: string } & typeof SyntheticBody.Type)
 
 type PromptSubmission = Extract<Submission, { readonly kind: "prompt" }>
@@ -145,6 +146,7 @@ export type WireOptions = {
     readonly text: string
     readonly signal: AbortSignal
   }>
+  readonly onSend?: Hook<{ readonly sessionID: string; readonly signal: AbortSignal }>
   readonly onInterrupt?: Hook<{ readonly sessionID: string }>
   readonly onFormCancel?: Hook<{ readonly sessionID: string; readonly formID: string }>
   readonly onFormReply?: Hook<FormReply>
@@ -303,6 +305,8 @@ export function ephemeralEvent<Type extends EphemeralEvent["type"]>(
 
 export const delivered = (sessionID: string, inboxID: string) =>
   durableEvent("session.inbox.delivered", { sessionID, inboxID })
+
+export const executionStarted = (sessionID: string) => durableEvent("session.execution.started", { sessionID })
 
 export const succeeded = (sessionID: string) => durableEvent("session.execution.succeeded", { sessionID })
 
@@ -868,6 +872,15 @@ function startServer(options: WireOptions, changed: () => void) {
           fake.submissions.push({ kind: "compact", sessionID: req.params.sessionID, ...input })
           fake.send(...turn(req.params.sessionID, input.id))
           return enqueued(req.params.sessionID, input.id, "compaction", {})
+        }),
+      },
+      "/api/session/:sessionID/send": {
+        POST: route(async (req) => {
+          const sessionID = req.params.sessionID
+          fake.submissions.push({ kind: "send", sessionID })
+          const hook = options.onSend ?? (() => [executionStarted(sessionID), succeeded(sessionID)])
+          await emit(hook({ sessionID, signal: req.signal }))
+          return noContent()
         }),
       },
       "/api/session/:sessionID/synthetic": {

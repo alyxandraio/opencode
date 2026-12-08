@@ -32,11 +32,14 @@ export const prepare = Effect.fnUntraced(function* (catalog: Catalog, content: r
   const text = visible.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
   const slash = detectSlashCommand(text)
   const id = SessionMessage.ID.create()
+  const builtin = slash ? builtinCommands.get(slash.name) : undefined
   return {
     start:
-      slash && builtinCommands.get(slash.name)?.start === "compaction"
+      builtin?.start === "compaction"
         ? { type: "compaction", id }
-        : { type: "input", id },
+        : builtin?.start === "send"
+          ? { type: "send", id }
+          : { type: "input", id },
     text,
     files: visible.flatMap((part) => (part.type === "file" ? [{ uri: part.url, name: part.filename }] : [])),
     synthetic: parts.flatMap((part) => (part.type === "text" && part.synthetic ? [part.text] : [])),
