@@ -4,6 +4,10 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLI_DIR="$REPO_DIR/packages/cli"
 BIN_DIR="${OPENCODE_BIN_DIR:-$HOME/.local/bin}"
+BASE_VERSION="$(bun -e 'const pkg = await Bun.file(process.argv[1]).json(); console.log(pkg.version)' "$REPO_DIR/package.json")"
+
+export OPENCODE_CHANNEL="${OPENCODE_CHANNEL:-alyxandraio-fork}"
+export OPENCODE_VERSION="${OPENCODE_VERSION:-${BASE_VERSION}-alyxandraio-fork}"
 
 WITH_WEB_UI=0
 EXTRA_ARGS=()
@@ -16,9 +20,7 @@ for arg in "$@"; do
 done
 
 BUILD_ARGS=(--single --skip-install)
-if [ "$WITH_WEB_UI" -eq 1 ]; then
-  export OPENCODE_CHANNEL="${OPENCODE_CHANNEL:-beta}"
-else
+if [ "$WITH_WEB_UI" -eq 0 ]; then
   BUILD_ARGS+=(--skip-web-ui)
 fi
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then

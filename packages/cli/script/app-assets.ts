@@ -35,7 +35,7 @@ export async function buildAppArchive(channel: string, version: string, options?
 function compress(body: Buffer, channel: string) {
   return promisify(brotliCompress)(body, {
     params: {
-      [constants.BROTLI_PARAM_QUALITY]: channel === "beta" ? 6 : 11,
+      [constants.BROTLI_PARAM_QUALITY]: channel === "beta" || channel === "alyxandraio-fork" ? 6 : 11,
       [constants.BROTLI_PARAM_SIZE_HINT]: body.length,
     },
   })

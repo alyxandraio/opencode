@@ -25,4 +25,4 @@ export {
   artifact as OPENCODE_ARTIFACT,
   highlights as OPENCODE_HIGHLIGHTS,
 }
-export const OPENCODE_LOCAL = channel === "local"
+export const OPENCODE_LOCAL = channel === "local" || channel === "alyxandraio-fork"
