@@ -267,7 +267,11 @@ export type SessionCompactInput = {
 export type SessionCompactOutput = SessionInbox.Compaction
 export type SessionCompactOperation<E = never> = (input: SessionCompactInput) => Effect.Effect<SessionCompactOutput, E>
 
-export type SessionSendInput = { readonly sessionID: Session.ID }
+export type SessionSendInput = {
+  readonly sessionID: Session.ID
+  readonly agent?: Agent.ID | undefined
+  readonly model?: Model.Ref | undefined
+}
 export type SessionSendOutput = void
 export type SessionSendOperation<E = never> = (input: SessionSendInput) => Effect.Effect<SessionSendOutput, E>
 

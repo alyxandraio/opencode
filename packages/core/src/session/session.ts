@@ -311,9 +311,14 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* requireOpen(session)
     yield* execution.resume(sessionID)
   })
-  const send = Effect.fn("Session.send")(function* (sessionID: SessionSchema.ID) {
+  const send = Effect.fn("Session.send")(function* (
+    sessionID: SessionSchema.ID,
+    input?: { readonly agent?: Agent.ID; readonly model?: Model.Ref },
+  ) {
     const session = yield* get(sessionID)
     yield* requireOpen(session)
+    // A running turn already carries on; one that is being stopped settles first, then this starts a fresh one.
+    if (yield* execution.isDraining(sessionID)) return yield* new BusyError({ sessionID })
     const db = database.db
     const revertSeq = session.revert
       ? (yield* db
@@ -340,6 +345,9 @@ export const make = Effect.fn("Session.make")(function* () {
       .pipe(Effect.orDie)
     if (!hasContent && !(yield* SessionInbox.has(db, sessionID, "input")))
       return yield* new SendEmptyError({ sessionID })
+    // Selections apply only once the send is accepted, so a rejected one leaves the session as it was.
+    if (input?.agent) yield* switchAgent(sessionID, { agent: input.agent })
+    if (input?.model) yield* switchModel(sessionID, { model: input.model })
     if (session.revert) yield* SessionRevert.commit(bus, session)
     yield* execution
       .resume(sessionID)

@@ -110,6 +110,45 @@ export const outputLimit = (limit: Model.Info["limit"], inputTokens?: Input["inp
   return Math.min(requested, Math.max(OUTPUT_TOKEN_MIN, room))
 }
 
+/** The turn added where the model carries on without new input, for example after `/send`. Never stored. */
+export const CONTINUE_PROMPT = "<system-update>Continue from where you left off.</system-update>"
+
+// A native window's checkpoint stands in for history and is meant to be followed directly by the model's next turn.
+const isCheckpoint = (message: Message) =>
+  message.role === "assistant" &&
+  message.content.length > 0 &&
+  message.content.every((part) => part.type === "compaction")
+
+const continuesAfter = (message: Message | undefined) => message?.role === "assistant" && !isCheckpoint(message)
+
+/**
+ * Two assistant messages only meet where the model carried on without new input: `/send`, or a turn resumed after an
+ * interruption. Many providers require roles to alternate, so a fixed continue turn goes between them. It renders the
+ * same on every request, which keeps the cached prefix stable. System messages between them are skipped over.
+ */
+export const withContinueTurns = (
+  messages: ReadonlyArray<SessionHookMessage.RequestMessage>,
+): Array<SessionHookMessage.RequestMessage> => {
+  let previous: Message | undefined
+  return messages.flatMap((message) => {
+    const continued = message.role === "assistant" && continuesAfter(previous) ? [Message.user(CONTINUE_PROMPT)] : []
+    if (message.role !== "system") previous = message
+    return [...continued, message]
+  })
+}
+
+/**
+ * A request for the model's next turn must end with user or tool input: newer models reject a trailing assistant
+ * message, and older ones would read it as a prefill and finish it instead of taking a turn. A continue turn is added
+ * when it does not, for example when `/send` follows a reply or an interrupted one.
+ */
+export const endWithContinueTurn = (
+  messages: ReadonlyArray<SessionHookMessage.RequestMessage>,
+): Array<SessionHookMessage.RequestMessage> =>
+  continuesAfter(messages.findLast((message) => message.role !== "system"))
+    ? [...messages, Message.user(CONTINUE_PROMPT)]
+    : [...messages]
+
 export const baseTranscript = (input: {
   readonly agent: Agent.Info
   readonly model: SessionRunnerModel.Resolved
@@ -132,10 +171,12 @@ export const baseTranscript = (input: {
       },
     ].filter((part) => part.text.length > 0),
     // Hooks read each stored message's metadata on the messages built from it; `prepare` strips it before the request.
-    messages: input.messages.flatMap((message) =>
-      toLLMMessages([message], input.model.ref, metadataKey).map(
-        (item): SessionHookMessage.RequestMessage =>
-          message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
+    messages: withContinueTurns(
+      input.messages.flatMap((message) =>
+        toLLMMessages([message], input.model.ref, metadataKey).map(
+          (item): SessionHookMessage.RequestMessage =>
+            message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
+        ),
       ),
     ),
   }

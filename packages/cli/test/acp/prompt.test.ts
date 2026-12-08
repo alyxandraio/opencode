@@ -296,6 +296,32 @@ describe("acp prompt turns over the wire", () => {
     })
   })
 
+  test("rejects /send while the agent is running and /send with arguments instead of hanging", async () => {
+    await using acp = await startSession({
+      fetch: (request) =>
+        /^\/api\/session\/[^/]+\/send$/.test(request.path)
+          ? Response.json(
+              {
+                _tag: "SessionBusyError",
+                sessionID: acp.sessionId,
+                message: "The agent is already running. /send continues a session once it has stopped.",
+              },
+              { status: 409 },
+            )
+          : undefined,
+    })
+
+    expect(await rpcError(acp.prompt(acp.sessionId, "/send"))).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining("The agent is already running"),
+    })
+    expect(await rpcError(acp.prompt(acp.sessionId, "/send keep going"))).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining("/send takes no arguments"),
+    })
+    expect(acp.server.requests.filter((request) => request.path.endsWith("/send"))).toHaveLength(1)
+  })
+
   test("reports a slash command's own failure message (#65715)", async () => {
     await using acp = await startSession({
       fetch: (request) =>

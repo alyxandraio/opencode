@@ -899,6 +899,7 @@ export function make(options: ClientOptions) {
           {
             method: "POST",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/send`,
+            body: { agent: input["agent"], model: input["model"] },
             successStatus: 204,
             declaredStatuses: [400, 401, 404, 409],
             empty: true,

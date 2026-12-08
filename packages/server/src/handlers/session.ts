@@ -482,9 +482,17 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.send",
         Effect.fnUntraced(function* (ctx) {
-          yield* session.send(ctx.params.sessionID).pipe(
+          yield* session.send(ctx.params.sessionID, { agent: ctx.payload.agent, model: ctx.payload.model }).pipe(
             Effect.catchTag("Session.NotFoundError", missingSession),
             Effect.catchTag("Session.ClosedError", closedSession),
+            Effect.catchTag(
+              "Session.BusyError",
+              (error) =>
+                new SessionBusyError({
+                  sessionID: error.sessionID,
+                  message: "The agent is already running. /send continues a session once it has stopped.",
+                }),
+            ),
             Effect.catchTag("Session.SendEmptyError", (error) =>
               Effect.fail(new InvalidRequestError({ message: error.message })),
             ),

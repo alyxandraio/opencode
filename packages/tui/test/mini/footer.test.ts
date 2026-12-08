@@ -281,8 +281,10 @@ test.each([false, true])("command menu uses its full height on first open (mono=
     expect(frame).toContain("Open editor")
     expect(frame).toContain("Show status")
     expect(frame).toContain("Compact session")
+    expect(frame).toContain("Send turn")
     expect(frame).toContain("New session")
-    expect(frame).toContain("Variant cycle")
+    // The fork's "Send turn" entry takes a row, so the last row that fits is now "Switch model".
+    expect(frame).toContain("Switch model")
   } finally {
     app.footer.destroy()
     app.renderer.destroy()

@@ -4048,7 +4048,11 @@ export type SessionCompactInput = {
 
 export type SessionCompactOutput = { data: SessionInboxCompaction }["data"]
 
-export type SessionSendInput = { readonly sessionID: string }
+export type SessionSendInput = {
+  readonly sessionID: string
+  readonly agent?: string | null | undefined
+  readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string } | null | undefined
+}
 
 export type SessionSendOutput = void
 

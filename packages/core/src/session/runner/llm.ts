@@ -327,7 +327,7 @@ const layer = Layer.effect(
             system: transcript.system,
             messages: stepLimitReached
               ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
-              : transcript.messages,
+              : SessionModelRequest.endWithContinueTurn(transcript.messages),
             // Keep tool definitions on the final Step to preserve the provider's cached prefix.
             toolChoice: stepLimitReached ? "none" : undefined,
             webSocket: "session",

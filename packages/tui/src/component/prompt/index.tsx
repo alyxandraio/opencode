@@ -199,17 +199,25 @@ function formatEditorContext(selection: EditorSelection) {
   return `<system-update>${ranges.join("\n")} This may or may not be relevant to the current task.</system-update>\n`
 }
 
-function matchedSlash(input: string, commands: readonly KeymapCommand[]) {
+function argumentSlash(input: string, commands: readonly KeymapCommand[]) {
   const head = parseSlashHead(input, /\s/)
   if (!head) return
   const command = commands.find(
     (command) =>
-      command.slash &&
-      (command.slash.arguments || head.arguments === "") &&
+      command.slash?.arguments &&
       (command.slash.name === head.name || command.slash.aliases?.includes(head.name) === true),
   )
   if (!command) return
-  return { command, input: command.slash?.arguments ? head.arguments : undefined }
+  return { command, input: head.arguments }
+}
+
+// `/send` adds no prompt, so typing it out in full must run it rather than send "/send" to the model.
+function sendSlash(input: string, commands: readonly KeymapCommand[]) {
+  const head = parseSlashHead(input, /\s/)
+  if (head?.name !== "send") return
+  const command = commands.find((command) => command.id === "session.send")
+  if (!command) return
+  return { command, arguments: head.arguments }
 }
 
 export function Prompt(props: PromptProps) {
@@ -1280,13 +1288,25 @@ export function Prompt(props: PromptProps) {
       }),
       renderer.widthMethod,
     )
-    const slash = matchedSlash(inputText, keymapCommands())
-    if (delivery === "queue" && (store.mode === "shell" || exitWord || slash)) {
+    const slash = argumentSlash(inputText, keymapCommands())
+    const send = store.mode === "shell" ? undefined : sendSlash(inputText, keymapCommands())
+    const customSend = (data.location.command.list(currentLocation.ref) ?? []).some((command) => command.name === "send")
+    if (send && send.arguments !== "" && !customSend) {
+      toast.show({ message: "/send takes no arguments; send them as a normal prompt instead", variant: "warning" })
+      return false
+    }
+    const sendNow = send && send.arguments === "" ? send : undefined
+    if (delivery === "queue" && (store.mode === "shell" || exitWord || slash || sendNow)) {
       toast.show({ message: "This prompt cannot be queued", variant: "warning" })
       return false
     }
     if (exitWord) {
       void exit()
+      return true
+    }
+    if (sendNow) {
+      clearPrompt()
+      await sendNow.command.run()
       return true
     }
     if (slash) {

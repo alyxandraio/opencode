@@ -331,6 +331,7 @@ export function createActiveSessionRegion(input: {
 
       return model ? { id: model.id, providerID: model.provider.id, variant: selection.variant.current() } : undefined
     },
+    agent: () => controls().agents.current || undefined,
   })
   command.register("palette", () => [
     {

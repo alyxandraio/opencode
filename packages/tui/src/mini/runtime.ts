@@ -921,7 +921,14 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       onContinue: async () => {
         await state.switching?.catch(() => {})
         const next = await ensureStream()
-        await state.sdk.session.send({ sessionID: state.sessionID }, formRequestOptions(state.location))
+        // The same selection a prompt would switch to; the server applies it only if it accepts the send.
+        const model = state.model
+          ? { providerID: state.model.providerID, id: state.model.modelID, variant: state.activeVariant }
+          : undefined
+        await state.sdk.session.send(
+          { sessionID: state.sessionID, agent: state.agent, model },
+          formRequestOptions(state.location),
+        )
         await next.handle.waitForIdle()
       },
       settle: async () => {

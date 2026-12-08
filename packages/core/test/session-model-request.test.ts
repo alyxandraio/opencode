@@ -1,9 +1,66 @@
 import { describe, expect, test } from "bun:test"
 import path from "node:path"
-import { Message, ToolMessage, ToolResultPart, Media, UserMessage, TextPart } from "@opencode/ai/effect"
-import { boundMedia, unsupportedParts } from "@opencode/core/session/model-request"
+import {
+  CompactionPart,
+  Message,
+  ToolMessage,
+  ToolResultPart,
+  Media,
+  ProviderID,
+  UserMessage,
+  TextPart,
+} from "@opencode/ai/effect"
+import {
+  boundMedia,
+  CONTINUE_PROMPT,
+  endWithContinueTurn,
+  unsupportedParts,
+  withContinueTurns,
+} from "@opencode/core/session/model-request"
 
 const capabilities = (input: string[]) => ({ tools: true, input, output: ["text"] })
+
+describe("SessionModelRequest continue turns", () => {
+  const roles = (messages: ReadonlyArray<Message>) => messages.map((message) => message.role)
+  const toolResult = Message.tool(ToolResultPart.make({ id: "call_1", name: "read", result: { type: "text", value: "ok" } }))
+  const checkpoint = Message.assistant([CompactionPart.make({ provider: ProviderID.make("openai"), encrypted: "opaque" })])
+
+  test("puts a continue turn between assistant messages that meet, past system messages", () => {
+    const messages = withContinueTurns([
+      Message.user("Start"),
+      Message.assistant("Stopped halfway"),
+      Message.system("Instructions changed"),
+      Message.assistant("Carried on"),
+      toolResult,
+      Message.assistant("Done"),
+    ])
+
+    expect(roles(messages)).toEqual(["user", "assistant", "system", "user", "assistant", "tool", "assistant"])
+    expect(messages[3]?.content).toEqual([TextPart.make(CONTINUE_PROMPT)])
+  })
+
+  test("ends a request that ends with an assistant message with a continue turn, past system messages", () => {
+    expect(roles(endWithContinueTurn([Message.user("Start"), Message.assistant("Stopped")]))).toEqual([
+      "user",
+      "assistant",
+      "user",
+    ])
+    expect(
+      roles(endWithContinueTurn([Message.user("Start"), Message.assistant("Stopped"), Message.system("Update")])),
+    ).toEqual(["user", "assistant", "system", "user"])
+  })
+
+  test("leaves requests ending with user or tool input, and native checkpoints, unchanged", () => {
+    const endsWithTool = [Message.user("Start"), Message.assistant("Calling"), toolResult]
+    expect(endWithContinueTurn(endsWithTool)).toEqual(endsWithTool)
+    expect(endWithContinueTurn([Message.user("Start")])).toEqual([Message.user("Start")])
+    expect(endWithContinueTurn([])).toEqual([])
+
+    const native = [Message.user("Start"), checkpoint, Message.assistant("After the checkpoint")]
+    expect(withContinueTurns(native)).toEqual(native)
+    expect(endWithContinueTurn([Message.user("Start"), checkpoint])).toEqual([Message.user("Start"), checkpoint])
+  })
+})
 
 describe("SessionModelRequest.unsupportedParts", () => {
   test("replaces unsupported user media with a visible error", () => {

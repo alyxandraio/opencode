@@ -669,7 +669,10 @@ const EndpointSessionCompact = (raw: RawClient["server.session"]) => (input: Ses
 
 const EndpointSessionSend = (raw: RawClient["server.session"]) => (input: SessionSendInput) =>
   preserveEffect<SessionSendOutput>()(
-    raw["session.send"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
+    raw["session.send"]({
+      params: { sessionID: input["sessionID"] },
+      payload: { agent: input["agent"], model: input["model"] },
+    }).pipe(Effect.mapError(mapClientError)),
   )
 
 const EndpointSessionRevertStage = (raw: RawClient["server.session"]) => (input: SessionRevertStageInput) =>

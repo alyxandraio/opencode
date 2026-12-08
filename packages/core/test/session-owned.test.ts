@@ -101,6 +101,7 @@ const setup = Effect.fnUntraced(function* (options?: {
   const execution = SessionExecution.Service.of({
     active: Effect.succeed(new Set<SessionSchema.ID>()),
     isActive: () => Effect.succeed(false),
+    isDraining: () => Effect.succeed(false),
     resume: (id) =>
       Effect.sync(() => {
         resumes.push(id)
@@ -636,6 +637,7 @@ describe("Session-owned handles", () => {
         execution: SessionExecution.Service.of({
           active: coordinator.active,
           isActive: coordinator.isActive,
+          isDraining: (id) => coordinator.draining.pipe(Effect.map((draining) => draining.has(id))),
           resume: (id) =>
             Effect.gen(function* () {
               resumes.push(id)

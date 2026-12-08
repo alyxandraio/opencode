@@ -2007,11 +2007,10 @@ export function createData(config: CreateDataInput) {
         return request
       },
       send(input: { sessionID: string; agent?: string; model?: ModelRef }) {
-        return sendAdmission(input.sessionID, async () => {
-          if (input.agent) await api().session.switchAgent({ sessionID: input.sessionID, agent: input.agent })
-          if (input.model) await api().session.switchModel({ sessionID: input.sessionID, model: input.model })
-          return api().session.send({ sessionID: input.sessionID })
-        })
+        // The server applies the agent and model only once it accepts the send.
+        return sendAdmission(input.sessionID, () =>
+          api().session.send({ sessionID: input.sessionID, agent: input.agent, model: input.model }),
+        )
       },
       // Runs a session request this layer does not model, such as a shell or a
       // server command, in the session's send chain: `prepare` and then `send`

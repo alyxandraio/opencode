@@ -22,6 +22,8 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** Checks for an execution that is running and not being stopped or settling. */
+  readonly isDraining: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /**
    * Starts execution while idle or joins the active execution. `continued` picks up a turn a
    * restart interrupted, so queued prompts keep waiting until that turn ends.
@@ -197,6 +199,7 @@ export const layer = Layer.effect(
     return Service.of({
       active: coordinator.active,
       isActive: coordinator.isActive,
+      isDraining: (sessionID) => coordinator.draining.pipe(Effect.map((draining) => draining.has(sessionID))),
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
           // The user stops pending doorbells along with the current execution. Serialize
@@ -248,6 +251,7 @@ export const noopLayer = Layer.succeed(
   Service.of({
     active: Effect.succeed(new Set()),
     isActive: () => Effect.succeed(false),
+    isDraining: () => Effect.succeed(false),
     resume: () => Effect.void,
     wake: () => Effect.void,
     interrupt: () => Effect.succeed(false),

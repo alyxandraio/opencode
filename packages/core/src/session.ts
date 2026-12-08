@@ -263,7 +263,14 @@ export interface Interface {
   readonly resume: (
     sessionID: SessionSchema.ID,
   ) => Effect.Effect<void, NotFoundError | ClosedError | SessionRunner.RunError>
-  readonly send: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError | ClosedError | SendEmptyError>
+  /**
+   * Runs the model's next turn from the latest point in the session without adding a user message. `agent` and
+   * `model` switch the session first, once the send is accepted.
+   */
+  readonly send: (
+    sessionID: SessionSchema.ID,
+    input?: { readonly agent?: Agent.ID; readonly model?: Model.Ref },
+  ) => Effect.Effect<void, NotFoundError | ClosedError | SendEmptyError | BusyError>
   readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   readonly synthetic: (
     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },

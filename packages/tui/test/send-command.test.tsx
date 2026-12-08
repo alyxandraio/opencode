@@ -5,7 +5,7 @@ import { Global } from "@opencode/util/global"
 import { createEventStream, createFetch, directory, json } from "./fixture/tui-client"
 import { tmpdir } from "./fixture/fixture"
 
-test("/send calls the session send endpoint, works with dismissed autocomplete, and toasts errors", async () => {
+test("/send calls the session send endpoint with the selection, works with dismissed autocomplete, and toasts errors", async () => {
   await using state = await tmpdir()
   const setup = await createTestRenderer({ width: 100, height: 30, kittyKeyboard: true })
   await setup.renderer.setupTerminal()
@@ -19,7 +19,8 @@ test("/send calls the session send endpoint, works with dismissed autocomplete, 
   const sendCalls = { count: 0 }
   const firstSend = Promise.withResolvers<void>()
   const secondSend = Promise.withResolvers<void>()
-  const calls = createFetch(async (url) => {
+  const sendBodies: unknown[] = []
+  const calls = createFetch(async (url, request) => {
     if (url.pathname === `/api/session/${sessionID}`)
       return json({
         data: {
@@ -55,6 +56,7 @@ test("/send calls the session send endpoint, works with dismissed autocomplete, 
     }
     if (url.pathname === `/api/session/${sessionID}/send`) {
       mutations.push("send")
+      sendBodies.push(await request.json())
       sendCalls.count += 1
       if (sendCalls.count === 1) firstSend.resolve()
       if (sendCalls.count === 2) secondSend.resolve()
@@ -91,7 +93,9 @@ test("/send calls the session send endpoint, works with dismissed autocomplete, 
     setup.mockInput.pressEnter()
     await firstSend.promise
     await setup.renderOnce()
-    expect(mutations).toEqual(["agent", "model", "send"])
+    // The agent and model travel with /send, so the server applies them only if it accepts the send.
+    expect(mutations).toEqual(["send"])
+    expect(sendBodies).toEqual([{ agent: "build", model: { providerID: "demo", id: "model" } }])
     expect(setup.captureCharFrame()).not.toContain("/send")
 
     // Dismissing autocomplete before Enter must still invoke /send instead of submitting "/send" as a prompt.
@@ -103,7 +107,16 @@ test("/send calls the session send endpoint, works with dismissed autocomplete, 
     await secondSend.promise
     const toasted = await setup.waitForFrame((frame) => frame.includes("Nothing to send yet"))
     expect(toasted).toContain("Nothing to send yet")
-    expect(mutations).toEqual(["agent", "model", "send", "agent", "model", "send"])
+    expect(mutations).toEqual(["send", "send"])
+
+    // Text after /send would be lost, so it is refused and left in the prompt.
+    await setup.mockInput.typeText("/send keep going")
+    setup.mockInput.pressEscape()
+    await setup.renderOnce()
+    setup.mockInput.pressEnter()
+    const refused = await setup.waitForFrame((frame) => frame.includes("/send takes no arguments"))
+    expect(refused).toContain("/send keep going")
+    expect(mutations).toEqual(["send", "send"])
   } finally {
     setup.renderer.destroy()
     await task

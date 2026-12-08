@@ -61,6 +61,8 @@ export type SessionCommandContext = {
   focusInput: () => void
   // The composer's model, which a compaction runs with.
   model: () => { id: string; providerID: string; variant?: string } | undefined
+  // The composer's agent, which `/send` switches to along with its model.
+  agent: () => string | undefined
 }
 
 const withCategory = (category: string) => {
@@ -535,7 +537,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     const sessionID = actions.session.identity.params.id
 
     if (!sessionID) return
-    void data.session.send({ sessionID, model: actions.model() }).catch((cause) => {
+    void data.session.send({ sessionID, agent: actions.agent(), model: actions.model() }).catch((cause) => {
       showToast({
         variant: "error",
         title: language.t("command.session.send"),

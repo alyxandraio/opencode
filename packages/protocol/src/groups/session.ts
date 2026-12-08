@@ -530,13 +530,15 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
     .add(
       HttpApiEndpoint.post("session.send", "/api/session/:sessionID/send", {
         params: { sessionID: Session.ID },
+        payload: Schema.Struct({ agent: Agent.ID.pipe(Schema.optional), model: Model.Ref.pipe(Schema.optional) }),
         success: HttpApiSchema.NoContent,
-        error: [InvalidRequestError, ConflictError, SessionNotFoundError],
+        error: [InvalidRequestError, ConflictError, SessionBusyError, SessionNotFoundError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.send",
           summary: "Send session turn",
-          description: "Start an agent turn at the latest point in the session without adding a user message.",
+          description:
+            "Start an agent turn at the latest point in the session without adding a user message. Optionally switch the agent and model first; nothing changes if the send is rejected.",
         }),
       ),
     )

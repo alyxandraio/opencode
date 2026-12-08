@@ -48,6 +48,7 @@ const executionLayer = Layer.effect(
     return SessionExecution.Service.of({
       active: coordinator.active,
       isActive: coordinator.isActive,
+      isDraining: (id) => coordinator.draining.pipe(Effect.map((draining) => draining.has(id))),
       resume: coordinator.run,
       interrupt: (sessionID) => coordinator.interrupt(sessionID),
       awaitIdle: coordinator.awaitIdle,

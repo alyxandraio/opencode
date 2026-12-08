@@ -39,12 +39,13 @@ import { Job } from "@opencode/core/job"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { Snapshot } from "@opencode/core/snapshot"
-import { NotFoundError, SendEmptyError, StepFailedError } from "@opencode/core/session/error"
+import { BusyError, NotFoundError, SendEmptyError, StepFailedError } from "@opencode/core/session/error"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
+import { CONTINUE_PROMPT } from "@opencode/core/session/model-request"
 import { Money } from "@opencode/schema/money"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -511,6 +512,7 @@ const layer = Layer.unwrap(
         return SessionExecution.Service.of({
           active: coordinator.active,
           isActive: coordinator.isActive,
+          isDraining: (id) => coordinator.draining.pipe(Effect.map((draining) => draining.has(id))),
           resume: coordinator.run,
           wake: coordinator.wake,
           interrupt: (sessionID) => coordinator.interrupt(sessionID),
@@ -776,6 +778,20 @@ const messageTexts = (request: LLMRequest, role: "user" | "system") =>
 const userTexts = (request: LLMRequest) => messageTexts(request, "user")
 const systemTexts = (request: LLMRequest) => messageTexts(request, "system")
 const messageRoles = (request: LLMRequest | undefined) => request?.messages.map((message) => message.role)
+
+const textParts = (text: string, id: string) => [
+  StreamEvent.textStart({ id }),
+  StreamEvent.textDelta({ id, text }),
+  StreamEvent.textEnd({ id }),
+]
+
+/** A request every provider accepts for the model's next turn: alternating roles, ending with user or tool input. */
+const expectSendable = (request: LLMRequest | undefined) => {
+  const roles = (messageRoles(request) ?? []).filter((role) => role !== "system")
+  expect(roles.length).toBeGreaterThan(0)
+  expect(roles.at(-1)).not.toBe("assistant")
+  expect(roles.some((role, index) => role === "assistant" && roles[index + 1] === "assistant")).toBe(false)
+}
 
 const recordedEventTypes = (id: Session.ID) =>
   Effect.gen(function* () {
@@ -3931,22 +3947,6 @@ describe("SessionRunnerLLM", () => {
     expect(userTexts(s.requests[1])[0]).toContain("<recent-context>\n[User]: Follow-up instruction.\n</recent-context>")
   })
 
-  scenario("automatically persists native windows, retains earlier users, and waits for fresh usage", function* (s) {
-    s.currentModel = LanguageModel.make({
-      id: "native",
-      provider: "openai",
-      api: OpenAIResponses.api.with({
-        baseURL: "https://api.openai.com/v1",
-        metadataKey: "openai",
-        options: { native: { store: false, include: ["reasoning.encrypted_content"] } },
-      }),
-    })
-    modelLimits.set("native", { context: 11_000, output: 1_000 })
-    s.compaction = { type: "native" }
-    const agents = yield* Agent.Service
-    yield* agents.transform((editor) =>
-      editor.update(Agent.defaultID, (agent) => {
-        agent.steps = 2
   scenario("keeps the initial user prompt verbatim across 3+ consecutive compactions", function* (s) {
     yield* s.llm.push(
       TestLLM.text("Reply 1", "r1"),
@@ -4061,6 +4061,22 @@ describe("SessionRunnerLLM", () => {
     },
   )
 
+  scenario("automatically persists native windows, retains earlier users, and waits for fresh usage", function* (s) {
+    s.currentModel = LanguageModel.make({
+      id: "native",
+      provider: "openai",
+      api: OpenAIResponses.api.with({
+        baseURL: "https://api.openai.com/v1",
+        metadataKey: "openai",
+        options: { native: { store: false, include: ["reasoning.encrypted_content"] } },
+      }),
+    })
+    modelLimits.set("native", { context: 11_000, output: 1_000 })
+    s.compaction = { type: "native" }
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.defaultID, (agent) => {
+        agent.steps = 2
       }),
     )
     yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "before-native", 10_000))
@@ -5830,7 +5846,8 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
 
     expect(s.requests).toHaveLength(1)
-    expect(messageRoles(s.requests[0])).toEqual(["user", "assistant"])
+    expect(messageRoles(s.requests[0])).toEqual(["user", "assistant", "user"])
+    expect(s.requests[0]?.messages[2]?.content).toEqual([TextPart.make(CONTINUE_PROMPT)])
     expect(s.requests[0]?.messages[1]?.content).toMatchObject([
       {
         type: "tool-call",
@@ -8540,12 +8557,15 @@ describe("SessionRunnerLLM", () => {
     yield* s.session.wait(sessionID)
 
     expect(s.requests).toHaveLength(3)
-    expect(s.requests[1]?.messages).toHaveLength(2)
+    expect(s.requests[1]?.messages).toHaveLength(3)
     expect(s.requests[1]?.messages).toMatchObject([
       { role: "user", content: [TextPart.make("Start the task")] },
       { role: "assistant", content: [TextPart.make("Stopped halfway")] },
+      { role: "user", content: [TextPart.make(CONTINUE_PROMPT)] },
     ])
-    expect(messageRoles(s.requests[2])).toEqual(["user", "assistant", "assistant", "tool"])
+    // The continue turn renders the same on later requests, so roles alternate and the cached prefix holds.
+    expect(messageRoles(s.requests[2])).toEqual(["user", "assistant", "user", "assistant", "tool"])
+    expect(s.requests[2]?.messages.slice(0, 3)).toEqual([...(s.requests[1]?.messages ?? [])])
     expect(s.executions).toEqual(["resumed"])
     expect(yield* s.context).toMatchObject([
       Expected.user("Start the task"),
@@ -8651,10 +8671,11 @@ describe("SessionRunnerLLM", () => {
 
     expect((yield* s.session.get(sessionID)).revert).toBeUndefined()
     expect(s.requests).toHaveLength(3)
-    expect(s.requests[2]?.messages).toHaveLength(2)
+    expect(s.requests[2]?.messages).toHaveLength(3)
     expect(s.requests[2]?.messages).toMatchObject([
       { role: "user", content: [TextPart.make("First prompt")] },
       { role: "assistant", content: [TextPart.make("First answer")] },
+      { role: "user", content: [TextPart.make(CONTINUE_PROMPT)] },
     ])
     expect(yield* s.context).toMatchObject([
       Expected.user("First prompt"),
@@ -8673,5 +8694,128 @@ describe("SessionRunnerLLM", () => {
 
     expect(s.requests).toHaveLength(1)
     expect(userTexts(s.requests[0])).toEqual(["Waiting in inbox"])
+  })
+
+  for (const kind of fragmentKinds)
+    scenario(`send continues with alternating roles after an interruption during ${kind}`, function* (s) {
+      const prompt = `Interrupt during ${kind}`
+      const fixture = fragmentFixture(kind, fragmentID(kind, "send"), ["Partial"])
+      const streamed = yield* Deferred.make<void>()
+      yield* s.admit(prompt)
+      yield* s.llm.push(
+        Stream.concat(
+          Stream.fromIterable([...textParts("Before the cut", "text-before"), ...fixture.partialEvents]),
+          Stream.fromEffect(Deferred.succeed(streamed, undefined)).pipe(Stream.flatMap(() => Stream.never)),
+        ),
+      )
+      const runner = yield* SessionRunner.Service
+      const fiber = yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.forkChild)
+      yield* Deferred.await(streamed)
+      yield* Fiber.interrupt(fiber)
+
+      yield* s.llm.push(TestLLM.toolCall("call-after-send", "echo", { text: "after" }), TestLLM.text("Done", "text-done"))
+      yield* s.session.send(sessionID)
+      yield* s.session.wait(sessionID)
+
+      const [, continued, afterTool] = s.requests
+      expectSendable(continued)
+      expectSendable(afterTool)
+      // A tool call cut off mid-input never ran, so it is dropped and the reply's text is what the request ends with.
+      expect(messageRoles(continued)).toEqual(["user", "assistant", "user"])
+      expect(userTexts(continued!)).toEqual([prompt, CONTINUE_PROMPT])
+      expect(s.executions).toEqual(["after"])
+      // Nothing is stored for the continue turn.
+      expect((yield* s.messages).filter((message) => message.type === "user")).toHaveLength(1)
+    })
+
+  scenario("send ends with a continue turn after a reply that only reasoned", function* (s) {
+    yield* s.llm.push(
+      TestLLM.stop(
+        StreamEvent.reasoningStart({ id: "reasoning-only" }),
+        StreamEvent.reasoningDelta({ id: "reasoning-only", text: "Thinking" }),
+        StreamEvent.reasoningEnd({ id: "reasoning-only" }),
+      ),
+      TestLLM.text("Answered after send", "text-after-reasoning"),
+    )
+    yield* s.runPrompt("Think first")
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect(s.requests).toHaveLength(2)
+    expectSendable(s.requests[1])
+    expect(userTexts(s.requests[1]!)).toEqual(["Think first", CONTINUE_PROMPT])
+  })
+
+  scenario("send twice in a row keeps roles alternating on every request", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("First stop", "text-stop-1"),
+      TestLLM.text("Second stop", "text-stop-2"),
+      TestLLM.text("Third stop", "text-stop-3"),
+    )
+    yield* s.runPrompt("Keep going")
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+    yield* s.session.send(sessionID)
+    yield* s.session.wait(sessionID)
+
+    expect(s.requests).toHaveLength(3)
+    s.requests.forEach(expectSendable)
+    expect(messageRoles(s.requests[2])).toEqual(["user", "assistant", "user", "assistant", "user"])
+    expect(userTexts(s.requests[2]!)).toEqual(["Keep going", CONTINUE_PROMPT, CONTINUE_PROMPT])
+  })
+
+  scenario("send rejects a session that is already running and leaves it running", function* (s) {
+    const streamed = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* s.admit("Long task")
+    yield* s.llm.push(
+      Stream.concat(
+        Stream.fromIterable(textParts("Working", "text-working")),
+        Stream.fromEffect(Deferred.succeed(streamed, undefined)).pipe(
+          Stream.flatMap(() => Stream.fromEffect(Deferred.await(release))),
+          Stream.flatMap(() => Stream.make(StreamEvent.finish({ reason: "stop" }))),
+        ),
+      ),
+    )
+    yield* s.session.resume(sessionID).pipe(Effect.forkChild)
+    yield* Deferred.await(streamed)
+
+    const other = Model.Ref.make({
+      providerID: Provider.ID.make(model.provider),
+      id: ID.make(model.id),
+      variant: Model.VariantID.make("high"),
+    })
+    expect(yield* s.session.send(sessionID, { model: other }).pipe(Effect.flip)).toBeInstanceOf(BusyError)
+    expect((yield* s.session.get(sessionID)).model?.variant).toBeUndefined()
+    yield* Deferred.succeed(release, undefined)
+    yield* s.session.wait(sessionID)
+    expect(s.requests).toHaveLength(1)
+  })
+
+  scenario("send switches agent and model only once it is accepted", function* (s) {
+    const other = Model.Ref.make({
+      providerID: Provider.ID.make(model.provider),
+      id: ID.make(model.id),
+      variant: Model.VariantID.make("high"),
+    })
+    expect(
+      yield* s.session.send(sessionID, { agent: Agent.ID.make("plan"), model: other }).pipe(Effect.flip),
+    ).toBeInstanceOf(SendEmptyError)
+    expect(yield* s.messages).toEqual([])
+
+    yield* s.llm.push(TestLLM.text("First answer", "text-first"), TestLLM.text("Carried on", "text-carried-on"))
+    yield* s.runPrompt("First prompt")
+    yield* s.session.send(sessionID, { agent: Agent.ID.make("build"), model: other })
+    yield* s.session.wait(sessionID)
+
+    expect((yield* s.session.get(sessionID)).model?.variant).toBe(Model.VariantID.make("high"))
+    // Newest first.
+    expect((yield* s.messages).map((message) => message.type)).toEqual([
+      "assistant",
+      "model-switched",
+      "assistant",
+      "user",
+    ])
+    expect(s.requests).toHaveLength(2)
   })
 })

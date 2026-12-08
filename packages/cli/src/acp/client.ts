@@ -4,6 +4,7 @@ import {
   CommandNotFoundError,
   InvalidCursorError,
   InvalidRequestError,
+  SessionBusyError,
   SessionNotFoundError,
 } from "@opencode/protocol/errors"
 import { Session } from "@opencode/schema/session"
@@ -24,6 +25,9 @@ export function classify(error: unknown): Effect.Effect<never, ACPError.Error> {
     return Effect.fail(new ACPError.SessionNotFoundError({ sessionId: error.sessionID }))
   if (error instanceof InvalidRequestError)
     return Effect.fail(new ACPError.InvalidRequestError({ message: error.message, field: error.field }))
+  // `/send` while the agent is still running.
+  if (error instanceof SessionBusyError)
+    return Effect.fail(new ACPError.InvalidRequestError({ message: error.message, field: "prompt" }))
   if (error instanceof InvalidCursorError)
     return Effect.fail(new ACPError.InvalidRequestError({ message: error.message, field: "cursor" }))
   if (error instanceof CommandNotFoundError)

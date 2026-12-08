@@ -33,6 +33,14 @@ export const prepare = Effect.fnUntraced(function* (catalog: Catalog, content: r
   const slash = detectSlashCommand(text)
   const id = SessionMessage.ID.create()
   const builtin = slash ? builtinCommands.get(slash.name) : undefined
+  const files = visible.flatMap((part) => (part.type === "file" ? [{ uri: part.url, name: part.filename }] : []))
+  // `/send` adds nothing to the conversation, so text or files sent with it would be lost without a word.
+  if (builtin?.start === "send" && (slash?.args || files.length > 0)) {
+    return yield* new ACPError.InvalidRequestError({
+      message: "/send takes no arguments or attachments; send them as a normal prompt instead",
+      field: "prompt",
+    })
+  }
   return {
     start:
       builtin?.start === "compaction"
@@ -41,7 +49,7 @@ export const prepare = Effect.fnUntraced(function* (catalog: Catalog, content: r
           ? { type: "send", id }
           : { type: "input", id },
     text,
-    files: visible.flatMap((part) => (part.type === "file" ? [{ uri: part.url, name: part.filename }] : [])),
+    files,
     synthetic: parts.flatMap((part) => (part.type === "text" && part.synthetic ? [part.text] : [])),
     slash,
     command: slash ? catalog.commands.find((item) => item.name === slash.name) : undefined,
