@@ -15,6 +15,7 @@ import { GoogleVertex } from "../src/providers/google-vertex.js"
 import { OpenAI } from "../src/providers/openai.js"
 import { XAI } from "../src/providers/xai.js"
 import { compileRequest } from "../src/route/client.js"
+import { Endpoint } from "../src/route/endpoint.js"
 import { it } from "./lib/effect.js"
 import { dynamicResponse, observe, type Call } from "./lib/http.js"
 
@@ -30,6 +31,9 @@ const local = Provider.make({
 })
 
 const withEnv = (env: Record<string, string>) => Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))
+
+// The base URL a request reads: the settings are checked and the environment read now.
+const readBaseURL = (model: LanguageModel) => Endpoint.baseURL(Api.baseURL(internal(model.api).baseURL, model.id))
 
 // Every request is answered with a 400, so a case only reads what was sent.
 const sent = (effect: Effect.Effect<unknown, unknown, AI.Service>) =>
@@ -158,9 +162,10 @@ describe("cloud providers", () => {
     Effect.gen(function* () {
       const model = AmazonBedrock.amazonBedrock({ apiKey: "k" }).model("m")
       expect(typeof model.api.baseURL).not.toBe("string")
-      const resolved = yield* Api.resolveBaseURL(model).pipe(withEnv({ AWS_REGION: "eu-west-3" }))
-      expect(resolved.baseURL).toBe("https://bedrock-runtime.eu-west-3.amazonaws.com")
-      expect((yield* Api.resolveBaseURL(model).pipe(withEnv({}))).baseURL).toBe(
+      expect(yield* readBaseURL(model).pipe(withEnv({ AWS_REGION: "eu-west-3" }))).toBe(
+        "https://bedrock-runtime.eu-west-3.amazonaws.com",
+      )
+      expect(yield* readBaseURL(model).pipe(withEnv({}))).toBe(
         "https://bedrock-runtime.us-east-1.amazonaws.com",
       )
       expect(AmazonBedrock.amazonBedrock({ apiKey: "k", region: "ap-south-1" }).model("m").api.baseURL).toBe(
@@ -172,7 +177,7 @@ describe("cloud providers", () => {
   it.effect("surface bad settings as typed errors, not throws", () =>
     Effect.gen(function* () {
       const model = AmazonBedrock.amazonBedrock({ apiKey: "k", auth: "sigv4" }).model("m", { api: "responses" })
-      const error = yield* Api.resolveBaseURL(model).pipe(Effect.flip)
+      const error = yield* readBaseURL(model).pipe(Effect.flip)
       expect(error).toBeInstanceOf(ProviderConfigurationError)
       expect(error.message).toBe("Amazon Bedrock Mantle SigV4 auth does not accept apiKey")
       const request = yield* compileRequest(ai.request({ model, prompt: "hi" })).pipe(Effect.flip)
@@ -200,16 +205,16 @@ describe("cloud providers", () => {
   it.effect("read Google Vertex's project and location from the environment", () =>
     Effect.gen(function* () {
       const model = GoogleVertex.googleVertex({ accessToken: "t" }).model("gemini-3.5-flash")
-      const resolved = yield* Api.resolveBaseURL(model).pipe(
+      const resolved = yield* readBaseURL(model).pipe(
         withEnv({ GOOGLE_CLOUD_PROJECT: "env-project", GOOGLE_CLOUD_LOCATION: "us-east5" }),
       )
-      expect(resolved.baseURL).toBe(
+      expect(resolved).toBe(
         "https://us-east5-aiplatform.googleapis.com/v1beta1/projects/env-project/locations/us-east5/publishers/google",
       )
-      const tuned = yield* Api.resolveBaseURL(
+      const tuned = yield* readBaseURL(
         GoogleVertex.googleVertex({ accessToken: "t", project: "p", location: "global" }).model("endpoints/42"),
       )
-      expect(tuned.baseURL).toBe("https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global")
+      expect(tuned).toBe("https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global")
     }),
   )
 })

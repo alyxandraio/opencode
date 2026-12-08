@@ -1,6 +1,5 @@
 import { describe, expect } from "bun:test"
 import { AI, ai, LanguageModel, Message } from "@opencode/ai/effect"
-import { Api } from "@opencode/ai/internal"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { compileRequest } from "@opencode/ai/testing"
 import { ConfigProvider, Effect, Exit, Layer } from "effect"
@@ -33,6 +32,12 @@ const sent = Effect.fnUntraced(function* (model: LanguageModel) {
   if (request !== undefined) return request
   return yield* Exit.isFailure(exit) ? Effect.failCause(exit.cause) : Effect.die("no request was sent")
 })
+
+// The api-version an Azure model sends, which its package reads with the base URL when the request is sent.
+const azureQuery = (model: LanguageModel) =>
+  withConfigEnv({ AZURE_OPENAI_API_KEY: "fixture" }, () => sent(model)).pipe(
+    Effect.map((request) => new URL(request.url).searchParams.get("api-version")),
+  )
 
 interface RequestOptions {
   readonly providerID?: Provider.ID
@@ -157,14 +162,14 @@ describe("ModelResolver", () => {
         name: "responses",
         baseURL: "https://modern-resource.openai.azure.com/openai/v1",
       })
-      expect((yield* Api.resolveBaseURL(responses)).query).toEqual({ "api-version": "2025-01-01-preview" })
+      expect((yield* azureQuery(responses))).toBe("2025-01-01-preview")
       expect(chat).toMatchObject({ id: "chat-deployment", provider: "azure" })
       expect(chat.api.name).toBe("chat-completions")
       expect(deployment).toMatchObject({ id: "legacy-url-deployment", provider: "azure" })
       expect(deployment.api.baseURL).toBe(
         "https://modern-resource.openai.azure.com/openai/deployments/legacy-url-deployment",
       )
-      expect((yield* Api.resolveBaseURL(deployment)).query).toEqual({ "api-version": "2025-01-01-preview" })
+      expect((yield* azureQuery(deployment))).toBe("2025-01-01-preview")
       expect(compatible).toMatchObject({ id: "legacy-deployment", provider: "azure" })
       expect(compatible.api.baseURL).toBe("https://legacy-resource.cognitiveservices.azure.com/openai")
     }),
@@ -215,7 +220,7 @@ describe("ModelResolver", () => {
         )
 
         expect(resolved.api.baseURL).toBe("https://resource.openai.azure.com/openai/v1")
-        expect((yield* Api.resolveBaseURL(resolved)).query).toEqual({ "api-version": "v1" })
+        expect((yield* azureQuery(resolved))).toBe("v1")
       }),
     ),
   )
@@ -317,16 +322,16 @@ describe("ModelResolver", () => {
               settings: { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "secret" },
             }),
           )
-          const headers = (yield* sent(resolved)).headers
-          return { baseURL: resolved.api.baseURL, authorization: headers.authorization }
+          const request = yield* sent(resolved)
+          return { url: request.url, authorization: request.headers.authorization }
         })
 
         const converse = yield* signed("@ai-sdk/amazon-bedrock", "anthropic.claude-sonnet-4-6")
         const mantle = yield* signed("@ai-sdk/amazon-bedrock/mantle", "openai.gpt-oss-120b")
 
-        expect(converse.baseURL).toBe("https://bedrock-runtime.eu-west-1.amazonaws.com")
+        expect(converse.url).toStartWith("https://bedrock-runtime.eu-west-1.amazonaws.com/")
         expect(converse.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/\d+\/eu-west-1\/bedrock\//)
-        expect(mantle.baseURL).toBe("https://bedrock-mantle.eu-west-1.api.aws/v1")
+        expect(mantle.url).toStartWith("https://bedrock-mantle.eu-west-1.api.aws/v1/")
         expect(mantle.authorization).toMatch(
           /^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/\d+\/eu-west-1\/bedrock-mantle\//,
         )
@@ -788,7 +793,7 @@ describe("ModelResolver", () => {
   it.effect("does not project API key metadata into settings or the request body", () =>
     Effect.gen(function* () {
       // V1 auth.json stored connect-form answers as API key metadata, and the legacy import preserves them there.
-      const failure = yield* ModelResolver.fromCatalogModel(
+      const unconfigured = yield* ModelResolver.fromCatalogModel(
         model(Provider.aisdk("@ai-sdk/azure"), {
           providerID: Provider.ID.azure,
           modelID: "responses-deployment",
@@ -797,7 +802,8 @@ describe("ModelResolver", () => {
           body: {},
         }),
         Credential.Key.make({ type: "key", key: "secret", metadata: { resourceName: "migrated-resource" } }),
-      ).pipe(Effect.flip)
+      )
+      const failure = yield* sent(unconfigured).pipe(Effect.flip)
       const resolved = yield* ModelResolver.fromCatalogModel(
         model(Provider.aisdk("@ai-sdk/azure"), {
           providerID: Provider.ID.azure,
@@ -809,7 +815,7 @@ describe("ModelResolver", () => {
         Credential.Key.make({ type: "key", key: "secret", metadata: { resourceName: "migrated-resource" } }),
       )
 
-      expect(failure).toBeInstanceOf(ModelResolver.ModelConfigurationError)
+      expect(failure).toMatchObject({ reason: { _tag: "InvalidRequest", message: "Azure requires resourceName or baseURL" } })
       expect(resolved.api.baseURL).toBe("https://configured-resource.openai.azure.com/openai/v1")
       expect(resolved.options?.http?.body).toBeUndefined()
     }),
@@ -1384,7 +1390,9 @@ describe("ModelResolver", () => {
       expect(togetherai.options?.native).toEqual({ reasoningEffort: "high" })
       expect(String(togetherai.provider)).toBe("test-provider")
       expect(groq.api.name).toBe("chat-completions")
-      expect((yield* Api.resolveBaseURL(groq)).protocol.id).toBe("groq-chat")
+      expect((yield* compileRequest(ai.request({ model: groq, prompt: "Hello", apiKey: "fixture" }))).protocol).toBe(
+        "groq-chat",
+      )
       expect(groq.options?.native).toEqual({ reasoningEffort: "high", parallelToolCalls: false })
       expect(String(groq.provider)).toBe("test-provider")
       expect(mistral.api.name).toBe("mistral-chat")
@@ -1529,9 +1537,9 @@ describe("ModelResolver", () => {
     }),
   )
 
-  it.effect("reports provider configuration errors from supported packages", () =>
+  it.effect("reports provider configuration errors from supported packages when the model sends", () =>
     Effect.gen(function* () {
-      const failure = yield* ModelResolver.fromCatalogModel(
+      const resolved = yield* ModelResolver.fromCatalogModel(
         model(Provider.aisdk("@ai-sdk/azure"), {
           providerID: Provider.ID.azure,
           modelID: "gpt-5.4-nano",
@@ -1543,16 +1551,10 @@ describe("ModelResolver", () => {
           refresh: "refresh",
           expires: Date.now() + 60_000,
         }),
-      ).pipe(Effect.flip)
+      )
+      const failure = yield* sent(resolved).pipe(Effect.flip)
 
-      expect(failure).toMatchObject({
-        _tag: "SessionRunnerModel.ModelConfigurationError",
-        providerID: "azure",
-        modelID: "test-model",
-        package: "@opencode/ai/providers/azure/responses",
-        detail: "Azure requires resourceName or baseURL",
-      })
-      expect(failure.message).toBe("Cannot initialize azure/test-model: Azure requires resourceName or baseURL")
+      expect(failure).toMatchObject({ reason: { _tag: "InvalidRequest", message: "Azure requires resourceName or baseURL" } })
     }),
   )
 
