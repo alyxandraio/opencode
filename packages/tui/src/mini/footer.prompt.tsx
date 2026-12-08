@@ -1406,7 +1406,6 @@ export function createPromptState(input: PromptInput): PromptState {
       next.parts.some((part) => part.type === "skill") ||
       next.mode === "shell" ||
       isNewCommand(next.text) ||
-      isCompactCommand(next.text) ||
       isSendCommand(next.text)
         ? undefined
         : parseSlashCommand(next.text, input.commands())
