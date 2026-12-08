@@ -3910,7 +3910,7 @@ describe("SessionRunnerLLM", () => {
     })
   })
 
-  scenario("keeps earlier user prompts verbatim post-compaction when under 30k and 10% of context", function* (s) {
+  scenario("keeps earlier user prompts verbatim post-compaction when under 8% of context", function* (s) {
     yield* s.llm.push(TestLLM.textWithUsage("First answer", "text-first-keep", 50_000))
     yield* s.runPrompt("Initial goal word for word: build the parser.")
 

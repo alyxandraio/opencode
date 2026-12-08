@@ -421,10 +421,10 @@ test("retained user budget counts attachments and drops whole oldest messages", 
   ).toHaveLength(1)
 })
 
-it.live("native trigger compaction keeps all user prompts under 30k and 10% even when exceeding keep", () =>
+it.live("native trigger compaction keeps all user prompts under 8% even when exceeding keep", () =>
   Effect.gen(function* () {
     const fixture = yield* setup()
-    // Configure a 400k window (10% = 40k, capped at 30k) while default keep is 15k.
+    // Configure a 400k window (8% = 32k) while default keep is 15k.
     const largeModel = { ...fixture.model, limit: { context: 400_000, output: 32_000 } }
     yield* fixture.prompt(`Initial prompt ${"a".repeat(10_000 * 4)}`)
     yield* fixture.prompt(`Second prompt ${"b".repeat(10_000 * 4)}`)

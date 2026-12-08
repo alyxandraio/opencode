@@ -2001,16 +2001,16 @@ flagged.effect("a fork drops the subagents and background jobs its parent's chec
   }),
 )
 
-test("user prompt retention budget requires strictly under 30k tokens and strictly under 10% of context", () => {
+test("user prompt retention budget requires strictly under 8% of context", () => {
   expect(SessionCompaction.fitsUserPromptBudget(0, { context: 200_000, output: 32_000 })).toBe(false)
-  expect(SessionCompaction.fitsUserPromptBudget(19_999, { context: 200_000, output: 32_000 })).toBe(true)
-  expect(SessionCompaction.fitsUserPromptBudget(20_000, { context: 200_000, output: 32_000 })).toBe(false)
-  expect(SessionCompaction.fitsUserPromptBudget(29_999, { context: 1_000_000, output: 128_000 })).toBe(true)
-  expect(SessionCompaction.fitsUserPromptBudget(30_000, { context: 1_000_000, output: 128_000 })).toBe(false)
-  expect(SessionCompaction.fitsUserPromptBudget(27_199, { context: 400_000, input: 272_000, output: 128_000 })).toBe(
+  expect(SessionCompaction.fitsUserPromptBudget(15_999, { context: 200_000, output: 32_000 })).toBe(true)
+  expect(SessionCompaction.fitsUserPromptBudget(16_000, { context: 200_000, output: 32_000 })).toBe(false)
+  expect(SessionCompaction.fitsUserPromptBudget(79_999, { context: 1_000_000, output: 128_000 })).toBe(true)
+  expect(SessionCompaction.fitsUserPromptBudget(80_000, { context: 1_000_000, output: 128_000 })).toBe(false)
+  expect(SessionCompaction.fitsUserPromptBudget(21_759, { context: 400_000, input: 272_000, output: 128_000 })).toBe(
     true,
   )
-  expect(SessionCompaction.fitsUserPromptBudget(27_200, { context: 400_000, input: 272_000, output: 128_000 })).toBe(
+  expect(SessionCompaction.fitsUserPromptBudget(21_760, { context: 400_000, input: 272_000, output: 128_000 })).toBe(
     false,
   )
 })
@@ -2035,7 +2035,7 @@ const compactStoredWithLimit = (
     return stored
   })
 
-it.effect("compaction keeps earlier user prompts verbatim when under 30k and 10% of context", () =>
+it.effect("compaction keeps earlier user prompts verbatim when under 8% of context", () =>
   Effect.gen(function* () {
     requests = []
     const db = (yield* Database.Service).db
@@ -2114,35 +2114,35 @@ it.effect("compaction deduplicates user prompts already in recent context and ke
   }),
 )
 
-it.effect("compaction omits user prompts at or above 10% of context or 30k tokens", () =>
+it.effect("compaction omits user prompts at or above 8% of context", () =>
   Effect.gen(function* () {
     requests = []
-    // 200k window -> 10% is 20k. 21k tokens of user prompts is < 30k but >= 10%, so omitted.
+    // 200k window -> 8% is 16k. 17k tokens of user prompts is >= 8%, so omitted.
     const overShare = yield* compactStoredWithLimit(
       Session.ID.make("ses_users_over_share"),
-      [textUser(tokenText(21_000)), textUser("Follow up")],
+      [textUser(tokenText(17_000)), textUser("Follow up")],
       { context: 200_000, output: 32_000 },
     )
     expect(overShare.metadata?.keepUserPrompts).toBeUndefined()
     expect(SessionRecentText.keptUserPrompts(overShare)).toBe("")
 
-    // 1M window -> 10% is 100k. 25k tokens fits both < 30k and < 10%, so kept.
-    const underCap = yield* compactStoredWithLimit(
-      Session.ID.make("ses_users_under_30k"),
-      [textUser(tokenText(25_000)), textUser("Follow up")],
+    // 1M window -> 8% is 80k. 50k tokens is < 8% (no fixed 30k cap), so kept.
+    const underShare = yield* compactStoredWithLimit(
+      Session.ID.make("ses_users_under_8pct"),
+      [textUser(tokenText(50_000)), textUser("Follow up")],
       { context: 1_000_000, output: 128_000 },
     )
-    expect(underCap.metadata?.keepUserPrompts).toBe(true)
-    expect(SessionRecentText.keptUserPrompts(underCap)).toContain("[User]: text")
+    expect(underShare.metadata?.keepUserPrompts).toBe(true)
+    expect(SessionRecentText.keptUserPrompts(underShare)).toContain("[User]: text")
 
-    // 1M window -> 10% is 100k. 31k tokens is < 10% but >= 30k, so omitted.
-    const overCap = yield* compactStoredWithLimit(
-      Session.ID.make("ses_users_over_30k"),
-      [textUser(tokenText(31_000)), textUser("Follow up")],
+    // 1M window -> 8% is 80k. 81k tokens is >= 8%, so omitted.
+    const overLargeShare = yield* compactStoredWithLimit(
+      Session.ID.make("ses_users_over_8pct"),
+      [textUser(tokenText(81_000)), textUser("Follow up")],
       { context: 1_000_000, output: 128_000 },
     )
-    expect(overCap.metadata?.keepUserPrompts).toBeUndefined()
-    expect(SessionRecentText.keptUserPrompts(overCap)).toBe("")
+    expect(overLargeShare.metadata?.keepUserPrompts).toBeUndefined()
+    expect(SessionRecentText.keptUserPrompts(overLargeShare)).toBe("")
   }),
 )
 
@@ -2210,7 +2210,7 @@ it.effect("user prompts survive multiple compactions and forks, and drop once cu
     if (forked?.type !== "compaction" || forked.status !== "completed") return yield* Effect.die("fork missing")
     expect(SessionRecentText.keptUserPrompts(forked)).toBe("[User]: Initial prompt\n\n[User]: Second prompt")
 
-    // Third compaction after a huge prompt pushes cumulative user prompts over 10% of 200k -> dropped
+    // Third compaction after a huge prompt pushes cumulative user prompts over 8% of 200k -> dropped
     const huge = textUser(tokenText(22_000))
     const nextSeq = (yield* db
       .select({ seq: SessionMessageTable.seq })

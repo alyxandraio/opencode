@@ -176,10 +176,8 @@ const CACHE_MARGIN = 30_000
 const PRECOMPUTED_TAIL_SHARE = 0.4
 /** Failed background summaries after which no new one starts until the next compaction. */
 const PRECOMPUTE_MAX_FAILURES = 2
-/** Maximum estimated tokens of conversation user prompts kept verbatim post-compaction. */
-const USER_PROMPTS_MAX_TOKENS = 30_000
 /** Maximum share of the model's context window that kept conversation user prompts may occupy. */
-const USER_PROMPTS_MAX_SHARE = 0.1
+const USER_PROMPTS_MAX_SHARE = 0.08
 
 const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -498,7 +496,7 @@ export const layer = Layer.effect(
      *
      *   <conversation-checkpoint>
      *     <summary>S2</summary>
-     *     <user-prompts>U1 … U18</user-prompts>   when all user prompts fit under 30k tokens and 10% of the window
+     *     <user-prompts>U1 … U18</user-prompts>   when all user prompts fit under 8% of the window
      *     <recent-context>E19</recent-context>
      *   </conversation-checkpoint>
      *   [new messages…]
@@ -1214,11 +1212,11 @@ const retainNativeUserMessages = (
   return sendable.slice(oldestToDrop(sendable, estimateMessage, keep))
 }
 
-/** Whether all conversation user prompts fit under 30k tokens and under 10% of the model's context window. */
+/** Whether all conversation user prompts fit under 8% of the model's context window. */
 export const fitsUserPromptBudget = (tokens: number, limit: SessionContext.Loaded["model"]["limit"]) => {
   if (tokens <= 0) return false
   const window = inputWindow(limit) || UNKNOWN_WINDOW
-  return tokens < USER_PROMPTS_MAX_TOKENS && tokens < window * USER_PROMPTS_MAX_SHARE
+  return tokens < window * USER_PROMPTS_MAX_SHARE
 }
 
 const shouldKeepUserPrompts = Effect.fnUntraced(function* (
