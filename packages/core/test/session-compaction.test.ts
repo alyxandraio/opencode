@@ -1893,3 +1893,293 @@ flagged.effect("a fork drops the subagents and background jobs its parent's chec
     expect(forked?.metadata).not.toHaveProperty("background")
   }),
 )
+
+test("user prompt retention budget requires strictly under 30k tokens and strictly under 10% of context", () => {
+  expect(SessionCompaction.fitsUserPromptBudget(0, { context: 200_000, output: 32_000 })).toBe(false)
+  expect(SessionCompaction.fitsUserPromptBudget(19_999, { context: 200_000, output: 32_000 })).toBe(true)
+  expect(SessionCompaction.fitsUserPromptBudget(20_000, { context: 200_000, output: 32_000 })).toBe(false)
+  expect(SessionCompaction.fitsUserPromptBudget(29_999, { context: 1_000_000, output: 128_000 })).toBe(true)
+  expect(SessionCompaction.fitsUserPromptBudget(30_000, { context: 1_000_000, output: 128_000 })).toBe(false)
+  expect(SessionCompaction.fitsUserPromptBudget(27_199, { context: 400_000, input: 272_000, output: 128_000 })).toBe(
+    true,
+  )
+  expect(SessionCompaction.fitsUserPromptBudget(27_200, { context: 400_000, input: 272_000, output: 128_000 })).toBe(
+    false,
+  )
+})
+
+const compactStoredWithLimit = (
+  id: Session.ID,
+  messages: readonly SessionMessage.Info[],
+  limit: { context: number; input?: number; output: number },
+) =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    const compaction = yield* SessionCompaction.Service
+    const store = yield* SessionStore.Service
+    const session = yield* insertSession(id)
+    yield* storeMessages(id, messages)
+    const inputID = SessionMessage.ID.create()
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
+    const context = { ...loaded(session, messages), model: { ...resolved, limit } }
+    expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+    const stored = (yield* store.context(id))[0]
+    if (stored?.type !== "compaction" || stored.status !== "completed") return yield* Effect.die("compaction missing")
+    return stored
+  })
+
+it.effect("compaction keeps earlier user prompts verbatim when under 30k and 10% of context", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const steps = Array.from({ length: 60 }, (_, index) =>
+      Schema.decodeUnknownSync(SessionMessage.Assistant)({
+        id: SessionMessage.ID.create(),
+        type: "assistant",
+        agent: Agent.defaultID,
+        model: { id: "summary-model", providerID: "test" },
+        content: [
+          {
+            type: "tool",
+            id: `call_keep_users_${index}`,
+            name: "read",
+            state: { status: "completed", input: { index }, content: [{ type: "text", text: "x".repeat(1_250) }] },
+            time: { created: 0 },
+          },
+        ],
+        time: { created: 0, completed: 0 },
+      }),
+    )
+    const initialPrompt = SessionMessage.User.make({
+      id: SessionMessage.ID.create(),
+      type: "user",
+      text: "Initial goal word for word: parse CSV with custom delimiters.",
+      skills: [{ id: Skill.ID.make("csv"), name: Skill.Name.make("CSV"), text: "Internal skill instructions." }],
+      files: [{ mime: "image/png", data: "aGVsbG8=", name: "spec.png", source: { type: "inline" } }],
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    const followUp = textUser("Also support --pretty output.")
+    const id = Session.ID.make("ses_keep_user_prompts")
+    const stored = yield* compactStored(id, [initialPrompt, followUp, ...steps])
+
+    expect(stored.metadata?.keepUserPrompts).toBe(true)
+    expect(SessionRecentText.keptUserPrompts(stored)).toBe(
+      "[User]: Initial goal word for word: parse CSV with custom delimiters.\n[Attached image/png: spec.png]\n\n[User]: Also support --pretty output.",
+    )
+    expect(SessionRecentText.keptUserPrompts(stored)).not.toContain("Internal skill instructions.")
+
+    // Only the boolean flag is persisted in SQLite; the text is rebuilt on load.
+    const row = yield* db
+      .select()
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.id, stored.id))
+      .get()
+      .pipe(Effect.orDie)
+    expect(row?.data).toMatchObject({ metadata: { keepUserPrompts: true } })
+    expect(row?.data).not.toHaveProperty("metadata.userPrompts")
+
+    const [checkpoint] = toLLMMessages([stored], resolved.ref)
+    const text = checkpoint?.content[0]?.type === "text" ? checkpoint.content[0].text : ""
+    expect(text).toContain("<summary>\n## Objective\n- manual summary\n</summary>")
+    expect(text).toContain(
+      "<user-prompts>\n[User]: Initial goal word for word: parse CSV with custom delimiters.\n[Attached image/png: spec.png]\n\n[User]: Also support --pretty output.\n</user-prompts>",
+    )
+    expect(text).toContain("<recent-context>")
+  }),
+)
+
+it.effect("compaction deduplicates user prompts already in recent context and keeps single-turn prompts", () =>
+  Effect.gen(function* () {
+    requests = []
+    const twoTurns = yield* compactStored(Session.ID.make("ses_keep_users_dedup"), [
+      textUser("Initial request"),
+      textUser("Latest request"),
+    ])
+    expect(SessionRecentText.keptUserPrompts(twoTurns)).toBe("[User]: Initial request")
+    expect(SessionRecentText.kept(twoTurns)).toBe("[User]: Latest request")
+
+    const singleTurn = yield* compactStored(Session.ID.make("ses_keep_users_single"), [
+      textUser("Only initial request"),
+    ])
+    expect(singleTurn.metadata?.keepID).toBeUndefined()
+    expect(SessionRecentText.kept(singleTurn)).toBe("")
+    expect(SessionRecentText.keptUserPrompts(singleTurn)).toBe("[User]: Only initial request")
+  }),
+)
+
+it.effect("compaction omits user prompts at or above 10% of context or 30k tokens", () =>
+  Effect.gen(function* () {
+    requests = []
+    // 200k window -> 10% is 20k. 21k tokens of user prompts is < 30k but >= 10%, so omitted.
+    const overShare = yield* compactStoredWithLimit(
+      Session.ID.make("ses_users_over_share"),
+      [textUser(tokenText(21_000)), textUser("Follow up")],
+      { context: 200_000, output: 32_000 },
+    )
+    expect(overShare.metadata?.keepUserPrompts).toBeUndefined()
+    expect(SessionRecentText.keptUserPrompts(overShare)).toBe("")
+
+    // 1M window -> 10% is 100k. 25k tokens fits both < 30k and < 10%, so kept.
+    const underCap = yield* compactStoredWithLimit(
+      Session.ID.make("ses_users_under_30k"),
+      [textUser(tokenText(25_000)), textUser("Follow up")],
+      { context: 1_000_000, output: 128_000 },
+    )
+    expect(underCap.metadata?.keepUserPrompts).toBe(true)
+    expect(SessionRecentText.keptUserPrompts(underCap)).toContain("[User]: text")
+
+    // 1M window -> 10% is 100k. 31k tokens is < 10% but >= 30k, so omitted.
+    const overCap = yield* compactStoredWithLimit(
+      Session.ID.make("ses_users_over_30k"),
+      [textUser(tokenText(31_000)), textUser("Follow up")],
+      { context: 1_000_000, output: 128_000 },
+    )
+    expect(overCap.metadata?.keepUserPrompts).toBeUndefined()
+    expect(SessionRecentText.keptUserPrompts(overCap)).toBe("")
+  }),
+)
+
+it.effect("user prompts survive multiple compactions and forks, and drop once cumulative prompts exceed budget", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const bus = yield* Bus.Service
+    const store = yield* SessionStore.Service
+    const id = Session.ID.make("ses_keep_users_multi")
+    const session = yield* insertSession(id)
+
+    // First compaction
+    const firstBatch = [textUser("Initial prompt"), measured("First answer", 10_000), textUser("Second prompt")]
+    yield* storeMessages(id, firstBatch)
+    expect(yield* compactManually(session, firstBatch)).toEqual({ status: "completed" })
+    const afterFirst = yield* store.context(id)
+    expect(afterFirst[0]?.type === "compaction" && afterFirst[0].status === "completed").toBe(true)
+
+    // Second compaction: append another exchange and compact again
+    const third = textUser("Third prompt")
+    const thirdAnswer = measured("Third answer", 20_000)
+    const maxSeq = (yield* db
+      .select({ seq: SessionMessageTable.seq })
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.session_id, id))
+      .all()
+      .pipe(Effect.orDie)).reduce((max, row) => Math.max(max, row.seq), 0)
+    yield* db
+      .insert(SessionMessageTable)
+      .values(
+        [third, thirdAnswer].map((message, index) => {
+          const { id: msgID, type, ...data } = Schema.encodeSync(SessionMessage.Info)(message)
+          return {
+            id: SessionMessage.ID.make(msgID),
+            session_id: id,
+            type,
+            seq: maxSeq + index + 1,
+            time_created: 0,
+            data,
+          }
+        }),
+      )
+      .run()
+      .pipe(Effect.orDie)
+    yield* Bus.reserveSequence(db, id, maxSeq + 2)
+
+    const beforeSecond = yield* store.context(id)
+    expect(yield* compactManually(session, beforeSecond)).toEqual({ status: "completed" })
+    const [secondCheckpoint] = yield* store.context(id)
+    if (secondCheckpoint?.type !== "compaction" || secondCheckpoint.status !== "completed")
+      return yield* Effect.die("second compaction missing")
+    expect(secondCheckpoint.metadata?.keepUserPrompts).toBe(true)
+    expect(SessionRecentText.keptUserPrompts(secondCheckpoint)).toBe("[User]: Initial prompt\n\n[User]: Second prompt")
+    expect(SessionRecentText.kept(secondCheckpoint)).toContain("[User]: Third prompt")
+
+    // Fork preserves user prompts
+    const forkID = Session.ID.make("ses_keep_users_multi_fork")
+    yield* bus.publish(SessionEvent.Forked, {
+      sessionID: forkID,
+      parentID: id,
+      boundary: { type: "through", messageID: secondCheckpoint.id },
+    })
+    const [forked] = yield* store.context(forkID)
+    if (forked?.type !== "compaction" || forked.status !== "completed") return yield* Effect.die("fork missing")
+    expect(SessionRecentText.keptUserPrompts(forked)).toBe("[User]: Initial prompt\n\n[User]: Second prompt")
+
+    // Third compaction after a huge prompt pushes cumulative user prompts over 10% of 200k -> dropped
+    const huge = textUser(tokenText(22_000))
+    const nextSeq = (yield* db
+      .select({ seq: SessionMessageTable.seq })
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.session_id, id))
+      .all()
+      .pipe(Effect.orDie)).reduce((max, row) => Math.max(max, row.seq), 0)
+    const { id: hugeID, type: hugeType, ...hugeData } = Schema.encodeSync(SessionMessage.Info)(huge)
+    yield* db
+      .insert(SessionMessageTable)
+      .values({
+        id: SessionMessage.ID.make(hugeID),
+        session_id: id,
+        type: hugeType,
+        seq: nextSeq + 1,
+        time_created: 0,
+        data: hugeData,
+      })
+      .run()
+      .pipe(Effect.orDie)
+    yield* Bus.reserveSequence(db, id, nextSeq + 1)
+
+    const beforeThird = yield* store.context(id)
+    expect(yield* compactManually(session, beforeThird)).toEqual({ status: "completed" })
+    const [thirdCheckpoint] = yield* store.context(id)
+    if (thirdCheckpoint?.type !== "compaction" || thirdCheckpoint.status !== "completed")
+      return yield* Effect.die("third compaction missing")
+    expect(thirdCheckpoint.metadata?.keepUserPrompts).toBeUndefined()
+    expect(SessionRecentText.keptUserPrompts(thirdCheckpoint)).toBe("")
+  }),
+)
+
+it.effect("swapped-in background compaction keeps earlier user prompts when within budget", () =>
+  Effect.gen(function* () {
+    requests = []
+    const store = yield* SessionStore.Service
+    const compaction = yield* SessionCompaction.Service
+    const sessionID = Session.ID.make("ses_precompute_user_prompts")
+    const session = yield* insertSession(sessionID)
+    const history = precomputeHistory()
+    yield* storeMessages(sessionID, history.due)
+
+    yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, history.due) })).toEqual({
+      status: "completed",
+    })
+    const [checkpoint] = yield* store.context(sessionID)
+    if (checkpoint?.type !== "compaction" || checkpoint.status !== "completed")
+      return yield* Effect.die("compaction missing")
+    expect(checkpoint.metadata?.keepUserPrompts).toBe(true)
+    expect(SessionRecentText.keptUserPrompts(checkpoint)).toBe("[User]: First question\n\n[User]: Second question")
+    expect(SessionRecentText.kept(checkpoint)).toContain("[User]: Third question")
+  }),
+)
+
+it.effect("subsequent compaction can drop previous user prompts when shrinking an oversized request", () =>
+  Effect.gen(function* () {
+    requests = []
+    const session = yield* insertSession(Session.ID.make("ses_shrink_prev_user_prompts"))
+    // Previous summary is small, but previous userPrompts + new exchange exceed the 200k window.
+    const previous = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "auto",
+      summary: "## Objective\n- Keep going",
+      metadata: { keepUserPrompts: true, userPrompts: `[User]: ${tokenText(120_000)}` },
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    const next = textUser(tokenText(100_000))
+    expect(yield* compactManually(session, [previous, next])).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+    expect(requests[0].tools).toEqual([])
+    const lead = requests[0].messages[0]?.content[0]
+    const leadText = lead?.type === "text" ? lead.text : ""
+    expect(leadText).toContain("## Objective\n- Keep going")
+    expect(leadText).not.toContain("<user-prompts>")
+  }),
+)

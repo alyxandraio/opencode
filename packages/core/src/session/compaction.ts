@@ -16,6 +16,7 @@ import type { StreamOptions } from "@opencode/ai/internal"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { and, desc, eq, sql } from "drizzle-orm"
 import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
@@ -37,6 +38,7 @@ import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
+import { SessionMessageTable } from "./sql.js"
 import { SessionStore } from "./store.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
@@ -169,6 +171,10 @@ const CACHE_MARGIN = 30_000
 const PRECOMPUTED_TAIL_SHARE = 0.4
 /** Failed background summaries after which no new one starts until the next compaction. */
 const PRECOMPUTE_MAX_FAILURES = 2
+/** Maximum estimated tokens of conversation user prompts kept verbatim post-compaction. */
+const USER_PROMPTS_MAX_TOKENS = 30_000
+/** Maximum share of the model's context window that kept conversation user prompts may occupy. */
+const USER_PROMPTS_MAX_SHARE = 0.1
 
 const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -240,7 +246,7 @@ export const buildPrompt = (update: boolean, legacy = false, jobs = false) => {
       : []),
     "Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.",
     "Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.",
-    `Return only the updated Markdown sections. Do not reproduce the ${jobs ? "`<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>`" : "`<conversation-checkpoint>`, `<summary>`, or `<recent-context>`"} wrapper tags from the previous checkpoint.`,
+    `Return only the updated Markdown sections. Do not reproduce the ${jobs ? "`<conversation-checkpoint>`, `<summary>`, `<user-prompts>`, `<recent-context>`, `<subagents>`, or `<background-work>`" : "`<conversation-checkpoint>`, `<summary>`, `<user-prompts>`, or `<recent-context>`"} wrapper tags from the previous checkpoint.`,
     ...shared,
   ].join("\n\n")
 }
@@ -336,8 +342,8 @@ export const layer = Layer.effect(
           : summarize(selected, budget, settings.keep)
       return yield* compaction.pipe(
         Effect.matchEffect({
-          onSuccess: (result) => publish(selected, result),
-          onFailure: (failure) => publish(selected, failure),
+          onSuccess: (result) => publish(selected, result, context.model.limit),
+          onFailure: (failure) => publish(selected, failure, context.model.limit),
         }),
       )
     })
@@ -485,6 +491,7 @@ export const layer = Layer.effect(
      *
      *   <conversation-checkpoint>
      *     <summary>S2</summary>
+     *     <user-prompts>U1 … U18</user-prompts>   when all user prompts fit under 30k tokens and 10% of the window
      *     <recent-context>E19</recent-context>
      *   </conversation-checkpoint>
      *   [new messages…]
@@ -614,7 +621,7 @@ export const layer = Layer.effect(
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
             const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
-            const retained = recentUserMessages(history, context.model, keep)
+            const retained = retainNativeUserMessages(history, context.model, keep)
             const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
           })
@@ -758,14 +765,19 @@ export const layer = Layer.effect(
       // TODO: Read the previous summary from the hooked request once it no longer merges summary and recent into one
       // message. Until then it is rebuilt from storage, which drops a compaction hook's edits to that message.
       const lead = summary
-        ? toLLMMessages([{ ...summary, metadata: { ...summary.metadata, recent: "" } }], context.model.ref)
+        ? toLLMMessages(
+            [{ ...summary, metadata: { ...summary.metadata, recent: "", userPrompts: "" } }],
+            context.model.ref,
+          )
         : request.messages.slice(0, end)
+      const userPrompts = summary ? SessionRecentText.keptUserPrompts(summary) : ""
       const recent = summary ? SessionRecentText.kept(summary) : ""
 
       // A user message and everything after it, up to the next one, is one exchange. Each is rendered at every level
-      // once, so shortening is running arithmetic over these sizes. The previous summary's recent part is already
-      // shortened text: whole until it is omitted.
+      // once, so shortening is running arithmetic over these sizes. The previous summary's retained blocks are already
+      // shortened text: whole until omitted.
       const exchanges = [
+        ...(userPrompts ? [TRANSCRIPT_LEVELS.map((level) => (level === OMITTED ? "" : userPrompts))] : []),
         ...(recent ? [TRANSCRIPT_LEVELS.map((level) => (level === OMITTED ? "" : recent))] : []),
         ...request.messages
           .slice(end)
@@ -935,6 +947,7 @@ export const layer = Layer.effect(
     const publish = Effect.fnUntraced(function* (
       trigger: Trigger,
       outcome: Result | Failure,
+      sessionLimit: SessionContext.Loaded["model"]["limit"] = trigger.context.model.limit,
     ): Effect.fn.Return<Outcome> {
       const context = trigger.context
       const sessionID = context.session.id
@@ -960,7 +973,10 @@ export const layer = Layer.effect(
           }
         : {}
       const listed = Object.fromEntries(Object.entries(lists).filter(([, items]) => items.length > 0))
-      const metadata = Object.keys(listed).length > 0 ? { ...listed, ...outcome.metadata } : outcome.metadata
+      const keepUserPrompts =
+        outcome.native === undefined && (yield* shouldKeepUserPrompts(db, sessionID, sessionLimit))
+      const extra = { ...listed, ...(keepUserPrompts ? { keepUserPrompts: true } : {}) }
+      const metadata = Object.keys(extra).length > 0 ? { ...extra, ...outcome.metadata } : outcome.metadata
 
       yield* bus.publish(
         SessionEvent.Compaction.Ended,
@@ -1151,20 +1167,72 @@ const clip = (value: string) => {
   return `${chars.slice(0, half).join("")}\n[… ${omitted} characters omitted …]\n${chars.slice(-half).join("")}`
 }
 
+const sendableUserMessages = (
+  messages: ReadonlyArray<SessionMessage.Info>,
+  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities">,
+) =>
+  SessionModelRequest.boundImages(
+    SessionModelRequest.unsupportedParts(
+      toLLMMessages(
+        messages.filter((message) => message.type === "user").map((message) => ({ ...message, skills: undefined })),
+        model.ref,
+      ),
+      model.capabilities,
+    ),
+  )
+
 /** The newest whole, real user messages within `keep` tokens: no synthetic guidance, no half of an attachment. */
 export const recentUserMessages = (
   messages: ReadonlyArray<SessionMessage.Info>,
   model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities">,
   keep: number,
 ) => {
-  const users = messages
-    .filter((message) => message.type === "user")
-    .map((message) => ({ ...message, skills: undefined }))
-  const sendable = SessionModelRequest.boundImages(
-    SessionModelRequest.unsupportedParts(toLLMMessages(users, model.ref), model.capabilities),
-  )
+  const sendable = sendableUserMessages(messages, model)
   return sendable.slice(oldestToDrop(sendable, estimateMessage, keep))
 }
+
+const retainNativeUserMessages = (
+  messages: ReadonlyArray<SessionMessage.Info>,
+  model: SessionContext.Loaded["model"],
+  keep: number,
+) => {
+  const sendable = sendableUserMessages(messages, model)
+  const tokens = sendable.reduce((sum, message) => sum + estimateMessage(message), 0)
+  if (fitsUserPromptBudget(tokens, model.limit)) return sendable
+  return sendable.slice(oldestToDrop(sendable, estimateMessage, keep))
+}
+
+/** Whether all conversation user prompts fit under 30k tokens and under 10% of the model's context window. */
+export const fitsUserPromptBudget = (tokens: number, limit: SessionContext.Loaded["model"]["limit"]) => {
+  if (tokens <= 0) return false
+  const window = inputWindow(limit) || UNKNOWN_WINDOW
+  return tokens < USER_PROMPTS_MAX_TOKENS && tokens < window * USER_PROMPTS_MAX_SHARE
+}
+
+const shouldKeepUserPrompts = Effect.fnUntraced(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionContext.Loaded["session"]["id"],
+  limit: SessionContext.Loaded["model"]["limit"],
+) {
+  const running = yield* db
+    .select({ seq: SessionMessageTable.seq })
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "compaction"),
+        sql`json_extract(${SessionMessageTable.data}, '$.status') = 'running'`,
+      ),
+    )
+    .orderBy(desc(SessionMessageTable.seq))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  const users = yield* SessionHistory.userMessages(db, sessionID, running?.seq).pipe(Effect.orDie)
+  const text = users.map(SessionRecentText.userPromptToText).filter(Boolean).join("\n\n")
+  if (!text) return false
+  return fitsUserPromptBudget(Token.estimate(text), limit)
+})
 
 const total = (estimate: Estimate) => estimate.measured + estimate.estimated
 

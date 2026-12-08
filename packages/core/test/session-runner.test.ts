@@ -3908,6 +3908,27 @@ describe("SessionRunnerLLM", () => {
     })
   })
 
+  scenario("keeps earlier user prompts verbatim post-compaction when under 30k and 10% of context", function* (s) {
+    yield* s.llm.push(TestLLM.textWithUsage("First answer", "text-first-keep", 50_000))
+    yield* s.runPrompt("Initial goal word for word: build the parser.")
+
+    s.currentModel = smallWindowModel
+    s.requests.length = 0
+    yield* s.llm.push(
+      TestLLM.text("## Objective\n- Build the parser", "text-summary-keep"),
+      TestLLM.textWithUsage("Continued", "text-final-keep", 1_000),
+    )
+    yield* s.runPrompt("Follow-up instruction.")
+
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1])).toHaveLength(1)
+    expect(userTexts(s.requests[1])[0]).toContain("<summary>\n## Objective\n- Build the parser\n</summary>")
+    expect(userTexts(s.requests[1])[0]).toContain(
+      "<user-prompts>\n[User]: Initial goal word for word: build the parser.\n</user-prompts>",
+    )
+    expect(userTexts(s.requests[1])[0]).toContain("<recent-context>\n[User]: Follow-up instruction.\n</recent-context>")
+  })
+
   scenario("automatically persists native windows, retains earlier users, and waits for fresh usage", function* (s) {
     s.currentModel = LanguageModel.make({
       id: "native",

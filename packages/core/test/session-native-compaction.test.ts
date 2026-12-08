@@ -419,3 +419,23 @@ test("retained user budget counts attachments and drops whole oldest messages", 
     SessionCompaction.recentUserMessages([user("x".repeat(63_000 * 4)), { ...newest, text: "new" }], model, 64_000),
   ).toHaveLength(1)
 })
+
+it.live("native trigger compaction keeps all user prompts under 30k and 10% even when exceeding keep", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup()
+    // Configure a 400k window (10% = 40k, capped at 30k) while default keep is 15k.
+    const largeModel = { ...fixture.model, limit: { context: 400_000, output: 32_000 } }
+    yield* fixture.prompt(`Initial prompt ${"a".repeat(10_000 * 4)}`)
+    yield* fixture.prompt(`Second prompt ${"b".repeat(10_000 * 4)}`)
+    const context = { ...(yield* fixture.load), model: largeModel }
+    const inputID = SessionMessage.ID.create()
+    const bus = yield* Bus.Service
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: fixture.sessionID, reason: "manual", inputID })
+    expect(yield* fixture.compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+
+    const retained = decode(yield* fixture.checkpoint).filter((message) => message.role === "user")
+    expect(retained).toHaveLength(2)
+    expect(JSON.stringify(retained[0]?.content)).toContain("Initial prompt")
+    expect(JSON.stringify(retained[1]?.content)).toContain("Second prompt")
+  }),
+)

@@ -12,6 +12,25 @@ const TOOL_OUTPUT_MAX_CHARS = 1_250
 export const kept = (message: SessionMessage.CompactionCompleted) =>
   typeof message.metadata?.recent === "string" ? message.metadata.recent : ""
 
+/**
+ * The text of earlier conversation user prompts a summary compaction kept verbatim. History rebuilds it when
+ * `metadata.keepUserPrompts` is set.
+ */
+export const keptUserPrompts = (message: SessionMessage.CompactionCompleted) =>
+  typeof message.metadata?.userPrompts === "string" ? message.metadata.userPrompts : ""
+
+/** One user prompt as the retained user-prompts block shows it, without expanded skill instructions. */
+export const userPromptToText = (message: SessionMessage.User | SessionStored.User): string => {
+  const files =
+    message.files?.map((file) => {
+      const name = file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")
+      return `[Attached ${file.mime}: ${name}]`
+    }) ?? []
+  if (message.text) return [`[User]: ${message.text}`, ...files].join("\n")
+  if (files.length === 0) return ""
+  return `[User]: ${files.join("\n")}`
+}
+
 /** One message as the recent, verbatim part of a summary shows it. Empty for messages that part leaves out. */
 export const messageToText = (message: SessionMessage.Info | SessionStored.User): string => {
   switch (message.type) {

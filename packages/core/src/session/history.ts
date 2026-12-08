@@ -221,7 +221,7 @@ const messageEntries = Effect.fnUntraced(function* (
   const start = decoded[0]
   if (compaction && start && !replayable(start.message, boundary))
     return yield* messageEntries(db, sessionID, boundary, compaction.seq)
-  const entries = compaction ? yield* withRecentText(db, sessionID, decoded) : decoded
+  const entries = compaction ? yield* withCompactionText(db, sessionID, decoded) : decoded
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
@@ -239,11 +239,12 @@ const messageEntries = Effect.fnUntraced(function* (
 })
 
 /**
- * A summary compaction references its kept messages by `metadata.keepID` instead of storing them, so
- * history rebuilds their text from the messages between that one and the compaction, in memory only (see
- * `SessionRecentText.kept`). Compactions written before the reference have none and keep the text they stored.
+ * A summary compaction references its kept messages by `metadata.keepID` instead of storing them, and may mark
+ * `metadata.keepUserPrompts` to keep earlier conversation user prompts verbatim. History rebuilds their text from
+ * stored rows, in memory only (see `SessionRecentText.kept` and `SessionRecentText.keptUserPrompts`). Compactions
+ * written before `keepID` have none and keep the text they stored.
  */
-const withRecentText = Effect.fnUntraced(function* (
+const withCompactionText = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   entries: ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
@@ -252,31 +253,73 @@ const withRecentText = Effect.fnUntraced(function* (
   const compaction = first?.message
   if (compaction?.type !== "compaction" || compaction.status !== "completed") return entries
   const keepID = compaction.metadata?.keepID
-  if (!Schema.is(SessionMessage.ID)(keepID)) return entries
-  const start = yield* db
-    .select({ seq: SessionMessageTable.seq })
-    .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
-    .get()
-    .pipe(Effect.orDie)
-  if (!start) return entries
+  const start = Schema.is(SessionMessage.ID)(keepID)
+    ? yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
+        .get()
+        .pipe(Effect.orDie)
+    : undefined
+  const recent = start
+    ? yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            gte(SessionMessageTable.seq, start.seq),
+            lt(SessionMessageTable.seq, first.seq),
+          ),
+        )
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.flatMap((rows) => withParts(db, rows)),
+          // The recent text names attachments by mime and name only, so their bytes are never read.
+          Effect.flatMap((rows) => Effect.forEach(rows, decodeStoredRow, { concurrency: 1 })),
+          Effect.map((kept) => kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")),
+        )
+    : undefined
+  const userPrompts =
+    compaction.metadata?.keepUserPrompts === true
+      ? (yield* userMessages(db, sessionID, start?.seq ?? first.seq))
+          .map(SessionRecentText.userPromptToText)
+          .filter(Boolean)
+          .join("\n\n")
+      : undefined
+  if (recent === undefined && !userPrompts) return entries
+  const metadata = {
+    ...compaction.metadata,
+    ...(recent === undefined ? {} : { recent }),
+    ...(userPrompts ? { userPrompts } : {}),
+  }
+  return [{ ...first, message: { ...compaction, metadata } }, ...entries.slice(1)]
+})
+
+/** Stored user messages before `beforeSeq` (or all of them), without hydrating attachment blobs. */
+export const userMessages = Effect.fn("SessionHistory.userMessages")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  beforeSeq?: number,
+) {
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
-        gte(SessionMessageTable.seq, start.seq),
-        lt(SessionMessageTable.seq, first.seq),
+        eq(SessionMessageTable.type, "user"),
+        beforeSeq === undefined ? undefined : lt(SessionMessageTable.seq, beforeSeq),
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  // The recent text names attachments by mime and name only, so their bytes are never read.
-  const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
+  return yield* Effect.forEach(rows, (row) => decodeStoredUser(rowInput(row)).pipe(Effect.mapError(decodeError(row))), {
+    concurrency: 1,
+  })
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (
