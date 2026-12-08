@@ -176,8 +176,6 @@ const CACHE_MARGIN = 30_000
 const PRECOMPUTED_TAIL_SHARE = 0.4
 /** Failed background summaries after which no new one starts until the next compaction. */
 const PRECOMPUTE_MAX_FAILURES = 2
-/** Maximum share of the model's context window that kept conversation user prompts may occupy. */
-const USER_PROMPTS_MAX_SHARE = 0.08
 
 const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -625,8 +623,11 @@ export const layer = Layer.effect(
       const send = (request: LLMRequest) => {
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
-            const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
-            const retained = retainNativeUserMessages(history, context.model, keep)
+            const runningSeq = yield* runningCompactionSeq(db, context.session.id)
+            const users = yield* SessionHistory.hydratedUserMessages(db, context.session.id, runningSeq).pipe(
+              Effect.orDie,
+            )
+            const retained = retainNativeUserMessages(users, context.model, keep)
             const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
           })
@@ -982,8 +983,8 @@ export const layer = Layer.effect(
         : {}
       const listed = Object.fromEntries(Object.entries(lists).filter(([, items]) => items.length > 0))
       const keepUserPrompts =
-        outcome.native === undefined && (yield* shouldKeepUserPrompts(db, sessionID, sessionLimit))
-      const extra = { ...listed, ...(keepUserPrompts ? { keepUserPrompts: true } : {}) }
+        outcome.native === undefined ? yield* shouldKeepUserPrompts(db, sessionID, sessionLimit) : undefined
+      const extra = { ...listed, ...(keepUserPrompts === undefined ? {} : { keepUserPrompts }) }
       const metadata = Object.keys(extra).length > 0 ? { ...extra, ...outcome.metadata } : outcome.metadata
 
       yield* bus.publish(
@@ -1213,16 +1214,11 @@ const retainNativeUserMessages = (
 }
 
 /** Whether all conversation user prompts fit under 8% of the model's context window. */
-export const fitsUserPromptBudget = (tokens: number, limit: SessionContext.Loaded["model"]["limit"]) => {
-  if (tokens <= 0) return false
-  const window = inputWindow(limit) || UNKNOWN_WINDOW
-  return tokens < window * USER_PROMPTS_MAX_SHARE
-}
+export const fitsUserPromptBudget = SessionRecentText.fitsUserPromptBudget
 
-const shouldKeepUserPrompts = Effect.fnUntraced(function* (
+const runningCompactionSeq = Effect.fnUntraced(function* (
   db: Database.Interface["db"],
   sessionID: SessionContext.Loaded["session"]["id"],
-  limit: SessionContext.Loaded["model"]["limit"],
 ) {
   const running = yield* db
     .select({ seq: SessionMessageTable.seq })
@@ -1238,7 +1234,16 @@ const shouldKeepUserPrompts = Effect.fnUntraced(function* (
     .limit(1)
     .get()
     .pipe(Effect.orDie)
-  const users = yield* SessionHistory.userMessages(db, sessionID, running?.seq).pipe(Effect.orDie)
+  return running?.seq
+})
+
+const shouldKeepUserPrompts = Effect.fnUntraced(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionContext.Loaded["session"]["id"],
+  limit: SessionContext.Loaded["model"]["limit"],
+) {
+  const runningSeq = yield* runningCompactionSeq(db, sessionID)
+  const users = yield* SessionHistory.userMessages(db, sessionID, runningSeq).pipe(Effect.orDie)
   const text = users.map(SessionRecentText.userPromptToText).filter(Boolean).join("\n\n")
   if (!text) return false
   return fitsUserPromptBudget(Token.estimate(text), limit)

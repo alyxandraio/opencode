@@ -2,6 +2,7 @@ import { TestAI } from "@opencode/ai/testing"
 import { expect, test } from "bun:test"
 import {
   AIError,
+  CompactionPart,
   InvalidRequestError,
   StreamEvent,
   LanguageModel,
@@ -280,6 +281,12 @@ it.effect("history from the latest completed compaction matches the full transcr
       several: [textUser("a"), completedSummary("one"), textUser("b"), completedSummary("two"), textUser("c")],
       failed: [textUser("a"), completedSummary("one"), textUser("b"), failed, textUser("c")],
     }
+    const expectedPrompts: Record<string, string | undefined> = {
+      none: undefined,
+      one: "[User]: a",
+      several: "[User]: a\n\n[User]: b",
+      failed: "[User]: a",
+    }
     for (const [name, messages] of Object.entries(scenarios)) {
       const id = Session.ID.make(`ses_history_bound_${name}`)
       yield* insertSession(id)
@@ -290,7 +297,13 @@ it.effect("history from the latest completed compaction matches the full transcr
         all.findLastIndex((message) => message.type === "compaction" && message.status === "completed"),
       )
       const history = yield* SessionHistory.load(db, id, resolved.ref)
-      expect(toLLMMessages(history, resolved.ref)).toEqual(toLLMMessages(all.slice(start), resolved.ref))
+      const cut = all.slice(start)
+      const prompts = expectedPrompts[name]
+      const expected =
+        prompts && cut[0]?.type === "compaction" && cut[0].status === "completed"
+          ? [{ ...cut[0], metadata: { ...cut[0].metadata, userPrompts: prompts } }, ...cut.slice(1)]
+          : cut
+      expect(toLLMMessages(history, resolved.ref)).toEqual(toLLMMessages(expected, resolved.ref))
     }
   }),
 )
@@ -2123,7 +2136,7 @@ it.effect("compaction omits user prompts at or above 8% of context", () =>
       [textUser(tokenText(17_000)), textUser("Follow up")],
       { context: 200_000, output: 32_000 },
     )
-    expect(overShare.metadata?.keepUserPrompts).toBeUndefined()
+    expect(overShare.metadata?.keepUserPrompts).toBe(false)
     expect(SessionRecentText.keptUserPrompts(overShare)).toBe("")
 
     // 1M window -> 8% is 80k. 50k tokens is < 8% (no fixed 30k cap), so kept.
@@ -2141,7 +2154,7 @@ it.effect("compaction omits user prompts at or above 8% of context", () =>
       [textUser(tokenText(81_000)), textUser("Follow up")],
       { context: 1_000_000, output: 128_000 },
     )
-    expect(overLargeShare.metadata?.keepUserPrompts).toBeUndefined()
+    expect(overLargeShare.metadata?.keepUserPrompts).toBe(false)
     expect(SessionRecentText.keptUserPrompts(overLargeShare)).toBe("")
   }),
 )
@@ -2238,8 +2251,125 @@ it.effect("user prompts survive multiple compactions and forks, and drop once cu
     const [thirdCheckpoint] = yield* store.context(id)
     if (thirdCheckpoint?.type !== "compaction" || thirdCheckpoint.status !== "completed")
       return yield* Effect.die("third compaction missing")
-    expect(thirdCheckpoint.metadata?.keepUserPrompts).toBeUndefined()
+    expect(thirdCheckpoint.metadata?.keepUserPrompts).toBe(false)
     expect(SessionRecentText.keptUserPrompts(thirdCheckpoint)).toBe("")
+  }),
+)
+
+it.effect("loads all earlier user prompts for legacy v2.4.5 multi-compacted sessions and respects model limits", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const id = Session.ID.make("ses_legacy_v245_multi")
+    yield* insertSession(id)
+    const u1 = textUser("Initial v2.4.5 prompt before first compaction")
+    const u2 = textUser("Second v2.4.5 prompt before second compaction")
+    const u3 = textUser("Third v2.4.5 prompt kept in recent context")
+    const c1 = SessionMessage.CompactionCompleted.make({
+      ...completedSummary("## Objective\n- first v2.4.5 summary"),
+      metadata: { keepID: u1.id },
+    })
+    const c2 = SessionMessage.CompactionCompleted.make({
+      ...completedSummary("## Objective\n- second v2.4.5 summary"),
+      metadata: { keepID: u2.id },
+    })
+    // Official v2.4.5 wrote keepID without keepUserPrompts.
+    const c3 = SessionMessage.CompactionCompleted.make({
+      ...completedSummary("## Objective\n- third v2.4.5 summary"),
+      metadata: { keepID: u3.id },
+    })
+    const u4 = textUser("Prompt after loading in fork")
+    yield* storeMessages(id, [u1, c1, u2, c2, u3, c3, u4])
+
+    const loaded200k = yield* SessionHistory.load(db, id, resolved.ref, { context: 200_000 })
+    const checkpoint = loaded200k[0]
+    if (checkpoint?.type !== "compaction" || checkpoint.status !== "completed")
+      return yield* Effect.die("missing legacy checkpoint")
+    expect(checkpoint.metadata?.keepUserPrompts).toBeUndefined()
+    expect(SessionRecentText.keptUserPrompts(checkpoint)).toBe(
+      "[User]: Initial v2.4.5 prompt before first compaction\n\n[User]: Second v2.4.5 prompt before second compaction",
+    )
+    expect(SessionRecentText.kept(checkpoint)).toBe("[User]: Third v2.4.5 prompt kept in recent context")
+
+    const llmMessages = toLLMMessages(loaded200k, resolved.ref)
+    const checkpointText = llmMessages[0]?.content[0]?.type === "text" ? llmMessages[0].content[0].text : ""
+    expect(checkpointText).toContain("## Objective\n- third v2.4.5 summary")
+    expect(checkpointText).toContain(
+      "<user-prompts>\n[User]: Initial v2.4.5 prompt before first compaction\n\n[User]: Second v2.4.5 prompt before second compaction\n</user-prompts>",
+    )
+    expect(checkpointText).toContain(
+      "<recent-context>\n[User]: Third v2.4.5 prompt kept in recent context\n</recent-context>",
+    )
+
+    // Tiny window where cumulative prompts exceed 8% omits them dynamically.
+    const loadedTiny = yield* SessionHistory.load(db, id, resolved.ref, { context: 100 })
+    const tinyCheckpoint = loadedTiny[0]
+    if (tinyCheckpoint?.type !== "compaction" || tinyCheckpoint.status !== "completed")
+      return yield* Effect.die("missing tiny checkpoint")
+    expect(SessionRecentText.keptUserPrompts(tinyCheckpoint)).toBe("")
+  }),
+)
+
+it.effect("loads missing earlier user prompts for legacy v2.4.5 native-compacted sessions without duplicates", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const id = Session.ID.make("ses_legacy_v245_native")
+    yield* insertSession(id)
+    const u1 = textUser("Initial prompt before native compaction 1")
+    const u2 = textUser("Run tests")
+    const u3 = textUser("Run tests")
+    const c1 = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "auto",
+      summary: "",
+      model: resolved.ref,
+      native: {
+        messages: JSON.parse(
+          JSON.stringify([
+            Message.make({ id: u1.id, role: "user", content: u1.text }),
+            Message.assistant(CompactionPart.make({ provider: resolved.model.provider, encrypted: "native_1" })),
+          ]),
+        ),
+      },
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    // Legacy v2.4.5 second native compaction only kept u3 and dropped u1 and u2.
+    const c2 = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "auto",
+      summary: "",
+      model: resolved.ref,
+      native: {
+        messages: JSON.parse(
+          JSON.stringify([
+            Message.make({ id: u3.id, role: "user", content: u3.text }),
+            Message.assistant(CompactionPart.make({ provider: resolved.model.provider, encrypted: "native_2" })),
+          ]),
+        ),
+      },
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    yield* storeMessages(id, [u1, c1, u2, u3, c2])
+
+    const history = yield* SessionHistory.load(db, id, resolved.ref, { context: 200_000 })
+    const checkpoint = history[0]
+    if (checkpoint?.type !== "compaction" || checkpoint.status !== "completed")
+      return yield* Effect.die("missing native checkpoint")
+    // u3 is already in native.messages (matched by id), while u1 and u2 (even with same text as u3) are restored.
+    expect(SessionRecentText.keptUserPrompts(checkpoint)).toBe(
+      "[User]: Initial prompt before native compaction 1\n\n[User]: Run tests",
+    )
+    const llmMessages = toLLMMessages(history, resolved.ref)
+    expect(llmMessages).toHaveLength(3)
+    expect(llmMessages[0]?.role).toBe("user")
+    expect(llmMessages[1]?.role).toBe("assistant")
+    expect(llmMessages[2]?.role).toBe("user")
+    expect(llmMessages[2]?.content[0]?.type === "text" ? llmMessages[2].content[0].text : "").toContain(
+      "<user-prompts>\n[User]: Initial prompt before native compaction 1\n\n[User]: Run tests\n</user-prompts>",
+    )
   }),
 )
 

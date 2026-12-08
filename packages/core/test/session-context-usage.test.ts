@@ -532,4 +532,43 @@ describe("SessionContextUsage", () => {
         expect(usage.media.count).toBe(4)
       }),
   )
+
+  itDb.effect(
+    "accounts for retained earlier user prompts across multi-compacted legacy v2.4.5 sessions without hydrating blobs",
+    () =>
+      Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        const sessionID = sid("slim_legacy_multi_comp")
+        yield* seedSession(db, sessionID)
+
+        const initialPrompt = "Initial v2.4.5 requirement from before the first compaction."
+        const middlePrompt = "Second v2.4.5 requirement between compaction 1 and compaction 2."
+        yield* insertMsg(db, sessionID, 1, mid("u1"), "user", { text: initialPrompt, time: { created: t0 } })
+        yield* insertMsg(db, sessionID, 2, mid("c1"), "compaction", {
+          status: "completed",
+          reason: "auto",
+          summary: "First legacy summary.",
+          time: { created: t0 + 1 },
+        })
+        yield* insertMsg(db, sessionID, 3, mid("u2"), "user", { text: middlePrompt, time: { created: t0 + 2 } })
+        yield* insertMsg(db, sessionID, 4, mid("c2"), "compaction", {
+          status: "completed",
+          reason: "auto",
+          summary: "Second legacy summary.",
+          time: { created: t0 + 3 },
+        })
+        yield* insertMsg(db, sessionID, 5, mid("u3"), "user", { text: "Third turn.", time: { created: t0 + 4 } })
+
+        const hydrateSpy = spyOn(SessionBlob, "hydrate")
+        const raw = yield* SessionContextUsage.raw({ sessionID })
+        expect(hydrateSpy).not.toHaveBeenCalled()
+        hydrateSpy.mockRestore()
+
+        const cmpPart = raw.parts.find((p) => p.ref?.kind === "compaction")!
+        expect(cmpPart.ref).toEqual({ kind: "compaction", messageID: mid("c2") })
+        expect(cmpPart.chars).toBeGreaterThan(
+          "Second legacy summary.".length + initialPrompt.length + middlePrompt.length,
+        )
+      }),
+  )
 })

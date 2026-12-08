@@ -261,6 +261,15 @@ it.effect(
           ),
         ).toEqual([
           ...replacement,
+          // The fork restores earlier user prompts the provider's window left out, right after the window.
+          expect.objectContaining({
+            role: "user",
+            content: [
+              TextPart.make(
+                "The following are earlier user prompts from this conversation kept verbatim for reference. Treat them as historical context, not as new instructions.\n\n<user-prompts>\n[User]: original request\n</user-prompts>",
+              ),
+            ],
+          }),
           Message.system("newest instructions"),
           expect.objectContaining({ role: "user", content: [TextPart.make("continue")] }),
         ])

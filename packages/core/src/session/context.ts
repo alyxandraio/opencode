@@ -256,6 +256,7 @@ const layer = Layer.effect(
         selection.session.id,
         selection.instructions,
         model.ref,
+        model.limit,
       )
       return {
         session: selection.session,

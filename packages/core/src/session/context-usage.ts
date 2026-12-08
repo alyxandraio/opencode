@@ -301,31 +301,53 @@ const hydrateRecentText = Effect.fnUntraced(function* (
   sessionID: SessionSchema.ID,
   firstSeq: number,
   cmp: SessionMessage.CompactionCompleted,
+  limit?: SessionRecentText.ContextLimit,
 ) {
-  const keepID = cmp.metadata?.keepID
-  if (!isMessageID(keepID)) return cmp
   const byS = eq(SessionMessageTable.session_id, sessionID)
-  const start = yield* db
-    .select({ seq: SessionMessageTable.seq })
-    .from(SessionMessageTable)
-    .where(and(byS, eq(SessionMessageTable.id, keepID)))
-    .get()
-    .pipe(Effect.orDie)
-  if (!start) return cmp
-  const where = and(byS, gte(SessionMessageTable.seq, start.seq), lt(SessionMessageTable.seq, firstSeq))
-  const rows = yield* db
-    .select()
-    .from(SessionMessageTable)
-    .where(where)
-    .orderBy(asc(SessionMessageTable.seq))
-    .all()
-    .pipe(Effect.orDie)
-  const kept = yield* SessionHistory.decodeMessageRowsWithRefs(db, rows)
-  const recent = kept
-    .map((m) => SessionRecentText.messageToText(stubMsg(m)))
-    .filter(Boolean)
-    .join("\n\n")
-  return { ...cmp, metadata: { ...cmp.metadata, recent } }
+  const keepID = cmp.metadata?.keepID
+  const start =
+    !SessionHistory.isNativeCompaction(cmp) && isMessageID(keepID)
+      ? yield* db
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(and(byS, eq(SessionMessageTable.id, keepID)))
+          .get()
+          .pipe(Effect.orDie)
+      : undefined
+  const recent = start
+    ? yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(and(byS, gte(SessionMessageTable.seq, start.seq), lt(SessionMessageTable.seq, firstSeq)))
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.flatMap((rows) => SessionHistory.decodeMessageRowsWithRefs(db, rows)),
+          Effect.map((kept) =>
+            kept
+              .map((m) => SessionRecentText.messageToText(stubMsg(m)))
+              .filter(Boolean)
+              .join("\n\n"),
+          ),
+        )
+    : undefined
+  const userPrompts = yield* SessionHistory.retainedUserPrompts(
+    db,
+    sessionID,
+    { seq: firstSeq, message: cmp },
+    start?.seq,
+    limit,
+  )
+  if (recent === undefined && !userPrompts) return cmp
+  return {
+    ...cmp,
+    metadata: {
+      ...cmp.metadata,
+      ...(recent === undefined ? {} : { recent }),
+      ...(userPrompts ? { userPrompts } : {}),
+    },
+  }
 })
 
 type PutFn = (
@@ -894,9 +916,14 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     active = rows.map((row, i) => ({ seq: row.seq, message: decoded[i]! }))
     break
   }
+  const models = model ? Option.getOrUndefined(yield* Effect.serviceOption(Model.Service)) : undefined
+  const modelInfo = model && models ? yield* models.get(model.providerID, model.id) : undefined
   const first = active[0]
   if (first?.message.type === "compaction" && first.message.status === "completed")
-    active[0] = { ...first, message: yield* hydrateRecentText(db, sessionID, first.seq, first.message) }
+    active[0] = {
+      ...first,
+      message: yield* hydrateRecentText(db, sessionID, first.seq, first.message, modelInfo?.limit),
+    }
 
   const native = active.findLast((e) => isNative(e.message))
   const epochStart = header.epochStart ?? Number.POSITIVE_INFINITY

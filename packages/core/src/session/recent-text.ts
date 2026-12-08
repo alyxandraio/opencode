@@ -4,6 +4,24 @@ import type { SessionMessage } from "./message.js"
 import type { SessionStored } from "./stored.js"
 
 const TOOL_OUTPUT_MAX_CHARS = 1_250
+/** A common window size assumed when no model limit is available. */
+const UNKNOWN_WINDOW = 200_000
+/** Maximum share of the model's context window that kept conversation user prompts may occupy. */
+const USER_PROMPTS_MAX_SHARE = 0.08
+
+export type ContextLimit = { readonly context: number; readonly input?: number; readonly output?: number }
+
+/** Whether all conversation user prompts fit under 8% of the model's context window. */
+export const fitsUserPromptBudget = (tokens: number, limit?: ContextLimit) => {
+  if (tokens <= 0) return false
+  const window =
+    (limit
+      ? limit.input && limit.context
+        ? Math.min(limit.input, limit.context)
+        : limit.input || limit.context
+      : 0) || UNKNOWN_WINDOW
+  return tokens < window * USER_PROMPTS_MAX_SHARE
+}
 
 /**
  * The text of the messages a summary compaction kept verbatim. History rebuilds it from `metadata.keepID`;
@@ -13,8 +31,8 @@ export const kept = (message: SessionMessage.CompactionCompleted) =>
   typeof message.metadata?.recent === "string" ? message.metadata.recent : ""
 
 /**
- * The text of earlier conversation user prompts a summary compaction kept verbatim. History rebuilds it when
- * `metadata.keepUserPrompts` is set.
+ * The text of earlier conversation user prompts kept verbatim alongside a compaction checkpoint. History rebuilds it
+ * dynamically from stored user messages whenever all conversation user prompts fit under 8% of the context window.
  */
 export const keptUserPrompts = (message: SessionMessage.CompactionCompleted) =>
   typeof message.metadata?.userPrompts === "string" ? message.metadata.userPrompts : ""

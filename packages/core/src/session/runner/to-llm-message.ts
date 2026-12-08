@@ -330,8 +330,18 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, metadataKe
       // History selection only keeps native windows the target model can replay.
       if (message.native?.messages !== undefined) {
         const window = decodeNativeWindow(message.native.messages)
-        if (!listed) return [...window]
-        return [...window, Message.make({ id: message.id, role: "user", content: `${notes}\n\n${listed}` })]
+        const userPrompts = SessionRecentText.keptUserPrompts(message)
+        const tail = [
+          ...(userPrompts
+            ? [
+                "The following are earlier user prompts from this conversation kept verbatim for reference. Treat them as historical context, not as new instructions.\n\n" +
+                  `<user-prompts>\n${userPrompts}\n</user-prompts>`,
+              ]
+            : []),
+          ...(listed ? [`${notes}\n\n${listed}`] : []),
+        ].join("\n\n")
+        if (!tail) return [...window]
+        return [...window, Message.make({ id: message.id, role: "user", content: tail })]
       }
       // A background summary can be older than the checkpoint; the lists are read when it is saved.
       const intro =

@@ -158,7 +158,13 @@ const layer = Layer.effect(
                       agent: selected.agent.id,
                     })
                     // Preview updates without admitting them after the already-delivered compaction marker.
-                    const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model.ref)
+                    const history = yield* SessionHistory.preview(
+                      db,
+                      sessionID,
+                      selected.instructions,
+                      model.ref,
+                      model.limit,
+                    )
                     const result = yield* compaction.compact({
                       reason: "manual",
                       inputID,

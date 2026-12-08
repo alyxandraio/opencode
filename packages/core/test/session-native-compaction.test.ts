@@ -440,3 +440,30 @@ it.live("native trigger compaction keeps all user prompts under 8% even when exc
     expect(JSON.stringify(retained[1]?.content)).toContain("Second prompt")
   }),
 )
+
+it.live(
+  "native trigger compaction preserves initial user prompt across earlier summary and repeated native compactions",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const bus = yield* Bus.Service
+      yield* fixture.prompt("Initial prompt before summary compaction")
+      yield* bus.publish(SessionEvent.Compaction.Ended, {
+        sessionID: fixture.sessionID,
+        reason: "manual",
+        model: fixture.model.ref,
+        text: "## Objective\n- earlier summary compaction",
+      })
+      yield* fixture.prompt("Second prompt before native compaction 1")
+      expect(yield* fixture.compact).toEqual({ status: "completed" })
+      yield* fixture.prompt("Third prompt before native compaction 2")
+      expect(yield* fixture.compact).toEqual({ status: "completed" })
+
+      const retained = decode(yield* fixture.checkpoint).filter((message) => message.role === "user")
+      expect(retained.map((message) => message.content)).toEqual([
+        [TextPart.make("Initial prompt before summary compaction")],
+        [TextPart.make("Second prompt before native compaction 1")],
+        [TextPart.make("Third prompt before native compaction 2")],
+      ])
+    }),
+)

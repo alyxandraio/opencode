@@ -10,6 +10,7 @@ import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 import { Instructions } from "../instructions/index.js"
+import { Token } from "../util/token.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionRecentText } from "./recent-text.js"
@@ -21,6 +22,7 @@ type DatabaseService = Database.Interface["db"]
 const decode = Schema.decodeUnknownEffect(SessionMessage.Info)
 const decodeSync = Schema.decodeUnknownSync(SessionMessage.Info)
 const decodeStoredUser = Schema.decodeUnknownEffect(SessionStored.User)
+const decodeStoredUserOption = Schema.decodeUnknownOption(SessionStored.User)
 const decodeMedia = Schema.decodeUnknownEffect(SessionMessage.MediaInfo)
 const decodePartSync = Schema.decodeUnknownSync(SessionMessage.AssistantContent)
 export const encodePart = Schema.encodeSync(SessionMessage.AssistantContent)
@@ -223,6 +225,7 @@ const messageEntries = Effect.fnUntraced(function* (
   sessionID: SessionSchema.ID,
   boundary: Boundary,
   before?: number,
+  limit?: SessionRecentText.ContextLimit,
 ): Effect.fn.Return<
   ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
   MessageDecodeError
@@ -248,8 +251,8 @@ const messageEntries = Effect.fnUntraced(function* (
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
   const start = decoded[0]
   if (compaction && start && !replayable(start.message, boundary))
-    return yield* messageEntries(db, sessionID, boundary, compaction.seq)
-  const entries = compaction ? yield* withCompactionText(db, sessionID, decoded) : decoded
+    return yield* messageEntries(db, sessionID, boundary, compaction.seq, limit)
+  const entries = compaction ? yield* withCompactionText(db, sessionID, decoded, limit) : decoded
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
@@ -266,29 +269,104 @@ const messageEntries = Effect.fnUntraced(function* (
   )
 })
 
+const missingNativeUsers = (
+  allUsers: ReadonlyArray<{ readonly seq: number; readonly message: SessionStored.User }>,
+  window: ReadonlyArray<Message>,
+) => {
+  const windowUsers = window.filter((message) => message.role === "user")
+  const knownIDs = new Set<string>(allUsers.map((entry) => entry.message.id))
+  const exactIDs = new Set(
+    windowUsers.flatMap((message) => (message.id && knownIDs.has(message.id) ? [message.id] : [])),
+  )
+  const unmatchedTexts = new Map<string, number>()
+  for (const message of windowUsers) {
+    if (message.id && exactIDs.has(message.id)) continue
+    const text = message.content
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("\n")
+      .trim()
+    if (!text) continue
+    unmatchedTexts.set(text, (unmatchedTexts.get(text) ?? 0) + 1)
+  }
+  const missing: SessionStored.User[] = []
+  for (let index = allUsers.length - 1; index >= 0; index--) {
+    const entry = allUsers[index]!
+    if (exactIDs.has(entry.message.id)) continue
+    const text = entry.message.text.trim()
+    const count = text ? (unmatchedTexts.get(text) ?? 0) : 0
+    if (count > 0) {
+      unmatchedTexts.set(text, count - 1)
+      continue
+    }
+    missing.push(entry.message)
+  }
+  return missing.reverse()
+}
+
+export const retainedUserPrompts = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  first: { readonly seq: number; readonly message: SessionMessage.CompactionCompleted },
+  recentStartSeq: number | undefined,
+  limit?: SessionRecentText.ContextLimit,
+) {
+  const compaction = first.message
+  if (limit === undefined && compaction.metadata?.keepUserPrompts === false) return undefined
+  const allUsers = yield* userMessageEntries(db, sessionID, first.seq)
+  const allText = allUsers
+    .map((entry) => SessionRecentText.userPromptToText(entry.message))
+    .filter(Boolean)
+    .join("\n\n")
+  if (!allText) return undefined
+  const keep =
+    limit !== undefined
+      ? SessionRecentText.fitsUserPromptBudget(Token.estimate(allText), limit)
+      : compaction.metadata?.keepUserPrompts === true || SessionRecentText.fitsUserPromptBudget(Token.estimate(allText))
+  if (!keep) return undefined
+
+  if (isNativeCompaction(compaction)) {
+    const window = Option.getOrElse(decodeNativeWindow(compaction.native.messages), () => [])
+    // Only augment provider compaction checkpoints, leaving plugin-supplied custom replacement windows intact.
+    if (!window.some((message) => message.content.some((part) => part.type === "compaction"))) return undefined
+    const missing = missingNativeUsers(allUsers, window)
+    return missing.map(SessionRecentText.userPromptToText).filter(Boolean).join("\n\n") || undefined
+  }
+
+  const earlier = recentStartSeq === undefined ? allUsers : allUsers.filter((entry) => entry.seq < recentStartSeq)
+  return (
+    earlier
+      .map((entry) => SessionRecentText.userPromptToText(entry.message))
+      .filter(Boolean)
+      .join("\n\n") || undefined
+  )
+})
+
 /**
- * A summary compaction references its kept messages by `metadata.keepID` instead of storing them, and may mark
- * `metadata.keepUserPrompts` to keep earlier conversation user prompts verbatim. History rebuilds their text from
- * stored rows, in memory only (see `SessionRecentText.kept` and `SessionRecentText.keptUserPrompts`). Compactions
- * written before `keepID` have none and keep the text they stored.
+ * A summary compaction references its kept messages by `metadata.keepID` instead of storing them. History rebuilds
+ * their text from stored rows, in memory only (see `SessionRecentText.kept`), and dynamically attaches earlier
+ * conversation user prompts from across all prior compactions whenever they fit under 8% of the context window (see
+ * `SessionRecentText.keptUserPrompts`), including for checkpoints created before this fork.
  */
 const withCompactionText = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   entries: ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
+  limit?: SessionRecentText.ContextLimit,
 ) {
   const first = entries[0]
   const compaction = first?.message
   if (compaction?.type !== "compaction" || compaction.status !== "completed") return entries
+  const isNative = isNativeCompaction(compaction)
   const keepID = compaction.metadata?.keepID
-  const start = Schema.is(SessionMessage.ID)(keepID)
-    ? yield* db
-        .select({ seq: SessionMessageTable.seq })
-        .from(SessionMessageTable)
-        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
-        .get()
-        .pipe(Effect.orDie)
-    : undefined
+  const start =
+    !isNative && Schema.is(SessionMessage.ID)(keepID)
+      ? yield* db
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
+          .get()
+          .pipe(Effect.orDie)
+      : undefined
   const recent = start
     ? yield* db
         .select()
@@ -310,13 +388,13 @@ const withCompactionText = Effect.fnUntraced(function* (
           Effect.map((kept) => kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")),
         )
     : undefined
-  const userPrompts =
-    compaction.metadata?.keepUserPrompts === true
-      ? (yield* userMessages(db, sessionID, start?.seq ?? first.seq))
-          .map(SessionRecentText.userPromptToText)
-          .filter(Boolean)
-          .join("\n\n")
-      : undefined
+  const userPrompts = yield* retainedUserPrompts(
+    db,
+    sessionID,
+    { seq: first.seq, message: compaction },
+    start?.seq,
+    limit,
+  )
   if (recent === undefined && !userPrompts) return entries
   const metadata = {
     ...compaction.metadata,
@@ -326,8 +404,7 @@ const withCompactionText = Effect.fnUntraced(function* (
   return [{ ...first, message: { ...compaction, metadata } }, ...entries.slice(1)]
 })
 
-/** Stored user messages before `beforeSeq` (or all of them), without hydrating attachment blobs. */
-export const userMessages = Effect.fn("SessionHistory.userMessages")(function* (
+const userMessageEntries = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   beforeSeq?: number,
@@ -345,17 +422,54 @@ export const userMessages = Effect.fn("SessionHistory.userMessages")(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  return yield* Effect.forEach(rows, (row) => decodeStoredUser(rowInput(row)).pipe(Effect.mapError(decodeError(row))), {
-    concurrency: 1,
+  // Skip undecodable historical user rows so corrupt pre-compaction data never blocks loading active history.
+  return rows.flatMap((row) => {
+    const parsed = decodeStoredUserOption(rowInput(row))
+    return Option.isSome(parsed) ? [{ seq: row.seq, message: parsed.value }] : []
   })
+})
+
+/** Stored user messages before `beforeSeq` (or all of them), without hydrating attachment blobs. */
+export const userMessages = Effect.fn("SessionHistory.userMessages")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  beforeSeq?: number,
+) {
+  return (yield* userMessageEntries(db, sessionID, beforeSeq)).map((entry) => entry.message)
+})
+
+/** All stored user messages before `beforeSeq` (or all of them), with attachment blobs hydrated for model replay. */
+export const hydratedUserMessages = Effect.fn("SessionHistory.hydratedUserMessages")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  beforeSeq?: number,
+) {
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "user"),
+        beforeSeq === undefined ? undefined : lt(SessionMessageTable.seq, beforeSeq),
+      ),
+    )
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  const hydrated = yield* SessionBlob.hydrate(db, rows)
+  return (yield* Effect.forEach(hydrated, (row) => decodeMessageRow(row).pipe(Effect.option), {
+    concurrency: 1,
+  })).flatMap((entry) => (Option.isSome(entry) && entry.value.type === "user" ? [entry.value] : []))
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
+  limit?: SessionRecentText.ContextLimit,
 ) {
-  return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
+  return (yield* messageEntries(db, sessionID, boundary, undefined, limit)).map((entry) => entry.message)
 })
 
 export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(function* (
@@ -363,11 +477,12 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   sessionID: SessionSchema.ID,
   instructions: Instructions.List,
   boundary: Boundary,
+  limit?: SessionRecentText.ContextLimit,
 ) {
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
+        const messages = yield* messageEntries(db, sessionID, boundary, undefined, limit)
         return {
           initial: yield* InstructionState.initial(db, sessionID, instructions),
           entries: messages,
@@ -382,12 +497,13 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   sessionID: SessionSchema.ID,
   instructions: Instructions.List,
   boundary: Boundary,
+  limit?: SessionRecentText.ContextLimit,
 ) {
   const observed = yield* Instructions.read(instructions)
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
+        const messages = yield* messageEntries(db, sessionID, boundary, undefined, limit)
         // An active assistant may contain an unresolved tool call, so only preview the settled prefix.
         const unsettled = messages.findIndex(
           (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,

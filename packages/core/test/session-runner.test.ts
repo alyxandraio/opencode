@@ -3947,6 +3947,120 @@ describe("SessionRunnerLLM", () => {
     yield* agents.transform((editor) =>
       editor.update(Agent.defaultID, (agent) => {
         agent.steps = 2
+  scenario("keeps the initial user prompt verbatim across 3+ consecutive compactions", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("Reply 1", "r1"),
+      TestLLM.text("## Objective\n- Summary 1", "s1"),
+      TestLLM.text("Reply 2", "r2"),
+      TestLLM.text("## Objective\n- Summary 2", "s2"),
+      TestLLM.text("Reply 3", "r3"),
+      TestLLM.text("## Objective\n- Summary 3", "s3"),
+      TestLLM.text("Reply 4", "r4"),
+      TestLLM.text("## Objective\n- Summary 4", "s4"),
+      TestLLM.text("Reply 5", "r5"),
+    )
+
+    yield* s.runPrompt("Initial prompt word for word: build the compiler.")
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+
+    yield* s.runPrompt("Second requirement: keep source maps.")
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+
+    yield* s.runPrompt("Third requirement: emit diagnostics.")
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+
+    yield* s.runPrompt("Fourth requirement: add CLI flags.")
+    const afterThird = s.requests.at(-1)
+    if (!afterThird) return yield* Effect.die("missing request after third compaction")
+    expect(userTexts(afterThird)[0]).toContain("<summary>\n## Objective\n- Summary 3\n</summary>")
+    expect(userTexts(afterThird)[0]).toContain("Initial prompt word for word: build the compiler.")
+    expect(userTexts(afterThird)[0]).toContain("Second requirement: keep source maps.")
+    expect(userTexts(afterThird)[0]).toContain("Third requirement: emit diagnostics.")
+
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+
+    yield* s.runPrompt("Fifth prompt after fourth compaction.")
+    const afterFourth = s.requests.at(-1)
+    if (!afterFourth) return yield* Effect.die("missing request after fourth compaction")
+    expect(userTexts(afterFourth)[0]).toContain("<summary>\n## Objective\n- Summary 4\n</summary>")
+    expect(userTexts(afterFourth)[0]).toContain("Initial prompt word for word: build the compiler.")
+    expect(userTexts(afterFourth)[0]).toContain("Second requirement: keep source maps.")
+    expect(userTexts(afterFourth)[0]).toContain("Third requirement: emit diagnostics.")
+    expect(userTexts(afterFourth)[0]).toContain("Fourth requirement: add CLI flags.")
+  })
+
+  scenario(
+    "restores all earlier user prompts when loading a multi-compacted legacy v2.4.5 conversation",
+    function* (s) {
+      // Simulate a conversation compacted 3 times in official v2.4.5 (keepID present, no keepUserPrompts metadata).
+      yield* s.llm.push(TestLLM.text("Answer 1", "legacy-a1"))
+      const u1 = yield* s.runPrompt("Initial v2.4.5 prompt: migrate billing service.")
+      yield* s.bus.publish(
+        SessionEvent.Compaction.Ended,
+        {
+          sessionID,
+          reason: "auto",
+          model: Model.Ref.make({ providerID: Provider.ID.make(model.provider), id: ID.make(model.id) }),
+          text: "## Objective\n- v2.4.5 summary 1",
+        },
+        { metadata: { keepID: u1.id } },
+      )
+
+      yield* s.llm.push(TestLLM.text("Answer 2", "legacy-a2"))
+      const u2 = yield* s.runPrompt("Second v2.4.5 prompt: preserve webhook retries.")
+      yield* s.bus.publish(
+        SessionEvent.Compaction.Ended,
+        {
+          sessionID,
+          reason: "auto",
+          model: Model.Ref.make({ providerID: Provider.ID.make(model.provider), id: ID.make(model.id) }),
+          text: "## Objective\n- v2.4.5 summary 2",
+        },
+        { metadata: { keepID: u2.id } },
+      )
+
+      yield* s.llm.push(TestLLM.text("Answer 3", "legacy-a3"))
+      const u3 = yield* s.runPrompt("Third v2.4.5 prompt: add idempotency keys.")
+      yield* s.bus.publish(
+        SessionEvent.Compaction.Ended,
+        {
+          sessionID,
+          reason: "auto",
+          model: Model.Ref.make({ providerID: Provider.ID.make(model.provider), id: ID.make(model.id) }),
+          text: "## Objective\n- v2.4.5 summary 3",
+        },
+        { metadata: { keepID: u3.id } },
+      )
+
+      // Continuing the loaded v2.4.5 session (via /send or a new prompt) includes every earlier user prompt.
+      s.requests.length = 0
+      yield* s.llm.push(
+        TestLLM.text("Continued via send", "legacy-send"),
+        TestLLM.text("Answered new prompt", "legacy-u4"),
+      )
+      yield* s.session.send(sessionID)
+      yield* s.session.wait(sessionID)
+      expect(s.requests).toHaveLength(1)
+      expect(userTexts(s.requests[0])[0]).toContain("<summary>\n## Objective\n- v2.4.5 summary 3\n</summary>")
+      expect(userTexts(s.requests[0])[0]).toContain(
+        "<user-prompts>\n[User]: Initial v2.4.5 prompt: migrate billing service.\n\n[User]: Second v2.4.5 prompt: preserve webhook retries.\n</user-prompts>",
+      )
+      expect(userTexts(s.requests[0])[0]).toContain(
+        "<recent-context>\n[User]: Third v2.4.5 prompt: add idempotency keys.",
+      )
+
+      yield* s.runPrompt("Fourth prompt in fork.")
+      expect(s.requests).toHaveLength(2)
+      expect(userTexts(s.requests[1])[0]).toContain(
+        "<user-prompts>\n[User]: Initial v2.4.5 prompt: migrate billing service.\n\n[User]: Second v2.4.5 prompt: preserve webhook retries.\n</user-prompts>",
+      )
+    },
+  )
+
       }),
     )
     yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "before-native", 10_000))
