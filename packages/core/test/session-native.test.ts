@@ -266,7 +266,7 @@ it.effect(
             role: "user",
             content: [
               TextPart.make(
-                "The following are earlier user prompts from this conversation kept verbatim for reference. Treat them as historical context, not as new instructions.\n\n<user-prompts>\n[User]: original request\n</user-prompts>",
+                "The following are earlier user prompts from this conversation kept verbatim so you have full context on the user's original goals, preferences, and constraints. They have already been addressed earlier in the conversation; do not answer them as new prompts.\n\n<user-prompts>\n[User]: original request\n</user-prompts>",
               ),
             ],
           }),

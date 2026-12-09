@@ -12,6 +12,7 @@ import {
 } from "@opencode/ai/effect"
 import {
   boundMedia,
+  CHECKPOINT_CONTINUE_PROMPT,
   CONTINUE_PROMPT,
   endWithContinueTurn,
   unsupportedParts,
@@ -59,6 +60,36 @@ describe("SessionModelRequest continue turns", () => {
     const native = [Message.user("Start"), checkpoint, Message.assistant("After the checkpoint")]
     expect(withContinueTurns(native)).toEqual(native)
     expect(endWithContinueTurn([Message.user("Start"), checkpoint])).toEqual([Message.user("Start"), checkpoint])
+
+    const entrySummary = { ...Message.user("<conversation-checkpoint/>"), metadata: {} }
+    expect(endWithContinueTurn([entrySummary])).toEqual([entrySummary])
+    expect(withContinueTurns([entrySummary, Message.assistant("Answered latest prompt")])).toEqual([
+      entrySummary,
+      Message.assistant("Answered latest prompt"),
+    ])
+  })
+
+  test("adds a checkpoint continue turn when resuming directly from a summary checkpoint without a new user prompt", () => {
+    const summary = { ...Message.user("<conversation-checkpoint/>"), metadata: { continueFromSummary: true } }
+
+    const step1 = endWithContinueTurn([summary])
+    expect(roles(step1)).toEqual(["user", "user"])
+    expect(step1[1]?.content).toEqual([TextPart.make(CHECKPOINT_CONTINUE_PROMPT)])
+
+    const step1WithSystem = endWithContinueTurn([summary, Message.system("Instructions updated")])
+    expect(roles(step1WithSystem)).toEqual(["user", "system", "user"])
+    expect(step1WithSystem[2]?.content).toEqual([TextPart.make(CHECKPOINT_CONTINUE_PROMPT)])
+
+    const replayed = withContinueTurns([summary, Message.system("Instructions updated"), Message.assistant("Resumed")])
+    expect(roles(replayed)).toEqual(["user", "system", "user", "assistant"])
+    expect(replayed[2]?.content).toEqual([TextPart.make(CHECKPOINT_CONTINUE_PROMPT)])
+
+    const withNewUserPrompt = [summary, Message.user("Actual post-compaction prompt"), Message.assistant("Reply")]
+    expect(withContinueTurns(withNewUserPrompt)).toEqual(withNewUserPrompt)
+    expect(endWithContinueTurn([summary, Message.user("Actual post-compaction prompt")])).toEqual([
+      summary,
+      Message.user("Actual post-compaction prompt"),
+    ])
   })
 })
 

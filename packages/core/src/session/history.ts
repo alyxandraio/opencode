@@ -341,6 +341,30 @@ export const retainedUserPrompts = Effect.fnUntraced(function* (
   )
 })
 
+const CONVERSATIONAL_TYPES = ["user", "assistant", "synthetic", "shell", "skill"] as const
+
+const hasUnansweredUserPrompt = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  beforeSeq: number,
+) {
+  const last = yield* db
+    .select({ type: SessionMessageTable.type })
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        lt(SessionMessageTable.seq, beforeSeq),
+        inArray(SessionMessageTable.type, CONVERSATIONAL_TYPES),
+      ),
+    )
+    .orderBy(desc(SessionMessageTable.seq))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  return last?.type === "user"
+})
+
 /**
  * A summary compaction references its kept messages by `metadata.keepID` instead of storing them. History rebuilds
  * their text from stored rows, in memory only (see `SessionRecentText.kept`), and dynamically attaches earlier
@@ -395,11 +419,14 @@ const withCompactionText = Effect.fnUntraced(function* (
     start?.seq,
     limit,
   )
-  if (recent === undefined && !userPrompts) return entries
+  const continueFromSummary =
+    !isNative && (compaction.reason === "manual" || !(yield* hasUnansweredUserPrompt(db, sessionID, first.seq)))
+  if (recent === undefined && !userPrompts && !continueFromSummary) return entries
   const metadata = {
     ...compaction.metadata,
     ...(recent === undefined ? {} : { recent }),
     ...(userPrompts ? { userPrompts } : {}),
+    ...(continueFromSummary ? { continueFromSummary: true } : {}),
   }
   return [{ ...first, message: { ...compaction, metadata } }, ...entries.slice(1)]
 })

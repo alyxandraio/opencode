@@ -271,6 +271,12 @@ const modelSwitched = (message: SessionMessage.ModelSelected, model: Model.Ref):
   return [Message.effort({ effort: to.effort, previous: from.effort })]
 }
 
+const USER_PROMPTS_NOTE =
+  "<user-prompts> preserves earlier user messages from this conversation verbatim so you have full context on the user's original goals, preferences, and constraints; they have already been accounted for in <summary>, so do not answer them as new prompts."
+
+const NATIVE_USER_PROMPTS_NOTE =
+  "The following are earlier user prompts from this conversation kept verbatim so you have full context on the user's original goals, preferences, and constraints. They have already been addressed earlier in the conversation; do not answer them as new prompts."
+
 function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, metadataKey: string): Message[] {
   switch (message.type) {
     case "agent-switched":
@@ -332,12 +338,7 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, metadataKe
         const window = decodeNativeWindow(message.native.messages)
         const userPrompts = SessionRecentText.keptUserPrompts(message)
         const tail = [
-          ...(userPrompts
-            ? [
-                "The following are earlier user prompts from this conversation kept verbatim for reference. Treat them as historical context, not as new instructions.\n\n" +
-                  `<user-prompts>\n${userPrompts}\n</user-prompts>`,
-              ]
-            : []),
+          ...(userPrompts ? [`${NATIVE_USER_PROMPTS_NOTE}\n\n<user-prompts>\n${userPrompts}\n</user-prompts>`] : []),
           ...(listed ? [`${notes}\n\n${listed}`] : []),
         ].join("\n\n")
         if (!tail) return [...window]
@@ -352,13 +353,14 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, metadataKe
             : ` ${notes} Where the summary and these lists disagree, the lists are newer.`
       const kept = SessionRecentText.kept(message)
       const userPrompts = SessionRecentText.keptUserPrompts(message)
+      const userPromptsNote = userPrompts ? ` ${USER_PROMPTS_NOTE}` : ""
       return [
         Message.make({
           id: message.id,
           role: "user",
           content: [
             "<conversation-checkpoint>",
-            `The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.${intro}`,
+            `The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.${userPromptsNote}${intro}`,
             "",
             `<summary>\n${message.summary}\n</summary>`,
             ...(userPrompts ? ["", `<user-prompts>\n${userPrompts}\n</user-prompts>`] : []),

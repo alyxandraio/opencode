@@ -113,41 +113,57 @@ export const outputLimit = (limit: Model.Info["limit"], inputTokens?: Input["inp
 /** The turn added where the model carries on without new input, for example after `/send`. Never stored. */
 export const CONTINUE_PROMPT = "<system-update>Continue from where you left off.</system-update>"
 
+/**
+ * The turn added when the model continues directly from a summary checkpoint with no new user prompt after it (for
+ * example `/send` after `/compact`, or mid-turn compaction). Never stored.
+ */
+export const CHECKPOINT_CONTINUE_PROMPT =
+  "<system-update>No new user prompt was sent after the conversation checkpoint. Every `[User]:` message inside `<user-prompts>` and `<recent-context>` is from before the compaction and is included purely as background context on the user's goals and constraints—do not answer or re-address any of them. Continue executing the task directly from the previous agent's compaction notes in `<summary>` (especially `## Work State` and `## Next Move`), picking up where `<recent-context>` left off.</system-update>"
+
 // A native window's checkpoint stands in for history and is meant to be followed directly by the model's next turn.
 const isCheckpoint = (message: Message) =>
   message.role === "assistant" &&
   message.content.length > 0 &&
   message.content.every((part) => part.type === "compaction")
 
-const continuesAfter = (message: Message | undefined) => message?.role === "assistant" && !isCheckpoint(message)
+const isSummaryCheckpoint = (message: SessionHookMessage.RequestMessage) =>
+  message.role === "user" && message.metadata?.continueFromSummary === true
+
+const continuePromptAfter = (message: SessionHookMessage.RequestMessage | undefined) => {
+  if (!message) return undefined
+  if (message.role === "assistant" && !isCheckpoint(message)) return CONTINUE_PROMPT
+  if (isSummaryCheckpoint(message)) return CHECKPOINT_CONTINUE_PROMPT
+  return undefined
+}
 
 /**
- * Two assistant messages only meet where the model carried on without new input: `/send`, or a turn resumed after an
- * interruption. Many providers require roles to alternate, so a fixed continue turn goes between them. It renders the
- * same on every request, which keeps the cached prefix stable. System messages between them are skipped over.
+ * Assistant turns without new user or tool input—`/send` after a reply or summary checkpoint, or a turn resumed after
+ * an interruption—get a fixed continue turn in front of them so roles alternate and the model knows to carry on from
+ * the checkpoint or prior reply. It renders the same on every request, keeping the cached prefix stable.
  */
 export const withContinueTurns = (
   messages: ReadonlyArray<SessionHookMessage.RequestMessage>,
 ): Array<SessionHookMessage.RequestMessage> => {
-  let previous: Message | undefined
+  let previous: SessionHookMessage.RequestMessage | undefined
   return messages.flatMap((message) => {
-    const continued = message.role === "assistant" && continuesAfter(previous) ? [Message.user(CONTINUE_PROMPT)] : []
+    const prompt = message.role === "assistant" ? continuePromptAfter(previous) : undefined
+    const continued = prompt ? [Message.user(prompt)] : []
     if (message.role !== "system") previous = message
     return [...continued, message]
   })
 }
 
 /**
- * A request for the model's next turn must end with user or tool input: newer models reject a trailing assistant
- * message, and older ones would read it as a prefill and finish it instead of taking a turn. A continue turn is added
- * when it does not, for example when `/send` follows a reply or an interrupted one.
+ * A request for the model's next turn must end with active input: newer models reject a trailing assistant message,
+ * older ones read it as a prefill, and a bare summary checkpoint with no user prompt after it looks like historical
+ * `[User]:` lines waiting to be answered. Adds the matching continue turn when needed.
  */
 export const endWithContinueTurn = (
   messages: ReadonlyArray<SessionHookMessage.RequestMessage>,
-): Array<SessionHookMessage.RequestMessage> =>
-  continuesAfter(messages.findLast((message) => message.role !== "system"))
-    ? [...messages, Message.user(CONTINUE_PROMPT)]
-    : [...messages]
+): Array<SessionHookMessage.RequestMessage> => {
+  const prompt = continuePromptAfter(messages.findLast((message) => message.role !== "system"))
+  return prompt ? [...messages, Message.user(prompt)] : [...messages]
+}
 
 export const baseTranscript = (input: {
   readonly agent: Agent.Info

@@ -45,7 +45,7 @@ import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
-import { CONTINUE_PROMPT } from "@opencode/core/session/model-request"
+import { CHECKPOINT_CONTINUE_PROMPT, CONTINUE_PROMPT } from "@opencode/core/session/model-request"
 import { Money } from "@opencode/schema/money"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -8577,27 +8577,55 @@ describe("SessionRunnerLLM", () => {
 
   scenario("send continues from a manual compaction checkpoint without a new user prompt", function* (s) {
     yield* s.llm.push(
-      TestLLM.text("Initial reply", "text-initial"),
-      TestLLM.text("## Objective\n- Finish work", "send-summary"),
+      TestLLM.text("Switched branch and started test", "text-initial"),
+      TestLLM.text("Checked constraints and planned edits", "text-followup"),
+      TestLLM.text("## Objective\n- Finish work\n\n## Next Move\n1. Apply planned edits", "send-summary"),
+      TestLLM.toolCall("call-after-compact", "echo", { text: "applied-edits" }),
       TestLLM.text("Picked up from checkpoint", "text-picked-up"),
+      TestLLM.text("## Objective\n- Ready for next prompt", "prompt-summary"),
+      TestLLM.text("Answered explicit prompt", "text-explicit"),
     )
 
-    yield* s.runPrompt("Build the feature")
+    yield* s.runPrompt("Switch to termtest branch and write fragmentation test")
+    yield* s.runPrompt("Are you able to see the initial prompt?")
     yield* s.session.compact({ sessionID })
     yield* s.session.wait(sessionID)
-    expect(s.requests).toHaveLength(2)
+    expect(s.requests).toHaveLength(3)
 
     yield* s.session.send(sessionID)
     yield* s.session.wait(sessionID)
 
-    expect(s.requests).toHaveLength(3)
-    expect(s.requests[2]?.messages).toHaveLength(1)
-    expect(s.requests[2]?.messages[0]?.role).toBe("user")
-    expect(userTexts(s.requests[2])[0]).toContain("<summary>\n## Objective\n- Finish work\n</summary>")
+    expect(s.requests).toHaveLength(5)
+    expect(s.requests[3]?.messages).toHaveLength(2)
+    expect(messageRoles(s.requests[3])).toEqual(["user", "user"])
+    expect(userTexts(s.requests[3])[0]).toContain("<summary>\n## Objective\n- Finish work")
+    expect(userTexts(s.requests[3])[0]).toContain(
+      "<user-prompts> preserves earlier user messages from this conversation verbatim",
+    )
+    expect(userTexts(s.requests[3])[0]).toContain(
+      "<user-prompts>\n[User]: Switch to termtest branch and write fragmentation test\n</user-prompts>",
+    )
+    expect(userTexts(s.requests[3])[0]).toContain("<recent-context>\n[User]: Are you able to see the initial prompt?")
+    expect(s.requests[3]?.messages[1]?.content).toEqual([TextPart.make(CHECKPOINT_CONTINUE_PROMPT)])
+    // Later steps keep the exact [checkpoint, CHECKPOINT_CONTINUE_PROMPT] prefix so KV caches stay warm.
+    expect(messageRoles(s.requests[4])).toEqual(["user", "user", "assistant", "tool"])
+    expect(s.requests[4]?.messages.slice(0, 2)).toEqual([...(s.requests[3]?.messages ?? [])])
+    expect(s.executions).toEqual(["applied-edits"])
     expect(yield* s.context).toMatchObject([
-      { type: "compaction", status: "completed", summary: "## Objective\n- Finish work" },
+      { type: "compaction", status: "completed", summary: "## Objective\n- Finish work\n\n## Next Move\n1. Apply planned edits" },
+      Expected.assistant({}, [
+        Expected.completedTool({ id: "call-after-compact" }, { content: [Expected.text("applied-edits")] }),
+      ]),
       Expected.assistant({}, [Expected.text("Picked up from checkpoint")]),
     ])
+
+    // When a real user prompt follows a manual compaction instead of /send, no checkpoint continue prompt is added.
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+    yield* s.runPrompt("Explicit post-compaction prompt")
+    expect(s.requests).toHaveLength(7)
+    expect(messageRoles(s.requests[6])).toEqual(["user", "user"])
+    expect(userTexts(s.requests[6])[1]).toBe("Explicit post-compaction prompt")
   })
 
   scenario("send resets step allowance after hitting the agent step limit", function* (s) {
